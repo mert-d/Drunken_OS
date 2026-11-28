@@ -22,6 +22,7 @@ SequencedCore.DEFAULT_CONFIG = {
     mode          = "SEQUENCED",
     nodeId        = "SEQ-01",
     inputName     = "",
+    inputTankName = nil,
     ae2Name       = "",
     trashName     = nil,
     stations      = {
@@ -31,8 +32,14 @@ SequencedCore.DEFAULT_CONFIG = {
         sawDepot      = nil,
         spouts        = {}
     },
+    basins        = {
+        none        = nil,
+        heated      = nil,
+        superheated = nil
+    },
     pollRate      = 0.15,
     stepTimeout   = 15.0,
+    basinTimeout  = 20.0,
     rednetEnabled = true
 }
 
@@ -334,6 +341,11 @@ function SequencedCore.new(opts)
                 for sk, sv in pairs(v) do
                     self.cfg.stations[sk] = deepCopy(sv)
                 end
+            elseif k == "basins" and type(v) == "table" then
+                self.cfg.basins = deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
+                for bk, bv in pairs(v) do
+                    self.cfg.basins[bk] = deepCopy(bv)
+                end
             else
                 self.cfg[k] = deepCopy(v)
             end
@@ -342,6 +354,7 @@ function SequencedCore.new(opts)
     self.cfg.mode = "SEQUENCED"
     self.cfg.stations = self.cfg.stations or deepCopy(SequencedCore.DEFAULT_CONFIG.stations)
     self.cfg.stations.spouts = self.cfg.stations.spouts or {}
+    self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
 
     return self
 end
@@ -355,6 +368,11 @@ function SequencedCore:loadConfig()
                 for sk, sv in pairs(v) do
                     self.cfg.stations[sk] = deepCopy(sv)
                 end
+            elseif k == "basins" and type(v) == "table" then
+                self.cfg.basins = deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
+                for bk, bv in pairs(v) do
+                    self.cfg.basins[bk] = deepCopy(bv)
+                end
             else
                 self.cfg[k] = deepCopy(v)
             end
@@ -362,6 +380,7 @@ function SequencedCore:loadConfig()
         self.cfg.mode = "SEQUENCED"
         self.cfg.stations = self.cfg.stations or deepCopy(SequencedCore.DEFAULT_CONFIG.stations)
         self.cfg.stations.spouts = self.cfg.stations.spouts or {}
+        self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
         return true
     end
     return false
@@ -492,6 +511,8 @@ function SequencedCore:discoverPeripherals()
     local res = {
         deployers = {},
         depots = {},
+        basins = {},
+        fluidTanks = {},
         inventories = {},
         ae2Providers = {},
         wirelessModems = {},
@@ -505,7 +526,9 @@ function SequencedCore:discoverPeripherals()
         local isCrafter = nameOrTypeContains(name, "mechanical_crafter")
         local isDeployer = nameOrTypeContains(name, "deployer")
         local isDepot = nameOrTypeContains(name, "depot")
+        local isBasin = nameOrTypeContains(name, "basin")
         local isProvider = nameOrTypeContains(name, "pattern_provider")
+        local isSpout = nameOrTypeContains(name, "spout")
 
         if hasPeriphType(name, "monitor") then
             table.insert(res.monitors, name)
@@ -516,11 +539,22 @@ function SequencedCore:discoverPeripherals()
             table.insert(res.deployers, name)
         elseif isDepot then
             table.insert(res.depots, name)
+        elseif isBasin then
+            table.insert(res.basins, name)
         elseif isProvider then
             table.insert(res.ae2Providers, name)
         elseif not isCrafter and not nameOrTypeContains(name, "redstone_relay") then
+            local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
+            if not isTank and not isSpout then
+                local okT, tVal = callPeriph(name, "tanks")
+                if okT and type(tVal) == "table" then isTank = true end
+            end
+            if isTank and not isSpout then
+                table.insert(res.fluidTanks, name)
+            end
+
             local isInv = hasPeriphType(name, "inventory")
-            if not isInv then
+            if not isInv and not isTank then
                 local okL = callPeriph(name, "list")
                 local okS = callPeriph(name, "size")
                 isInv = (okL or okS) == true
@@ -533,6 +567,8 @@ function SequencedCore:discoverPeripherals()
 
     table.sort(res.deployers)
     table.sort(res.depots)
+    table.sort(res.basins)
+    table.sort(res.fluidTanks)
     table.sort(res.inventories)
     table.sort(res.ae2Providers, function(a, b)
         local da, db = isDirectSide(a), isDirectSide(b)
@@ -1280,5 +1316,66 @@ function SequencedCore:handleBaseBusMessage(senderId, msg, protocol)
     end
     return false, nil
 end
+
+function SequencedCore:getRemainingReservedMatchers()
+    local job = self.activeJob
+    if not (job and type(job.recipe) == "table" and type(job.recipe.sequence) == "table") then
+        return nil
+    end
+    local rec = job.recipe
+    local reserved = {}
+    if job.loop == 1 and job.stepIdx == 1 and job.state == "MOVE_TO_STATION" and rec.baseIngredient then
+        reserved[rec.baseIngredient] = (reserved[rec.baseIngredient] or 0) + 1
+    end
+    local loops = tonumber(rec.loops) or 1
+    local seq = rec.sequence
+    for l = (tonumber(job.loop) or 1), loops do
+        local startStep = (l == job.loop) and (tonumber(job.stepIdx) or 1) or 1
+        for s = startStep, #seq do
+            local st = seq[s]
+            local alreadyFed = (l == job.loop and s == job.stepIdx and job.state ~= "MOVE_TO_STATION")
+            if not alreadyFed and st and st.type == "deploying" and not st.keepHeldItem and st.item then
+                reserved[st.item] = (reserved[st.item] or 0) + 1
+            end
+        end
+    end
+    return next(reserved) ~= nil and reserved or nil
+end
+
+SequencedCore.tagHelpers = {
+    ensureItemTags = function(tagCache, periphName, slot, itemName)
+        if type(tagCache) ~= "table" or type(itemName) ~= "string" or itemName == "" then return nil end
+        if tagCache[itemName] ~= nil then return tagCache[itemName] end
+        local tags = {}
+        if type(periphName) == "string" and periphName ~= "" and slot then
+            local okDet, detail = callPeriph(periphName, "getItemDetail", slot)
+            if okDet and type(detail) == "table" and type(detail.tags) == "table" then
+                for k, v in pairs(detail.tags) do
+                    if v then tags[k] = true end
+                end
+            end
+        end
+        tagCache[itemName] = tags
+        return tags
+    end,
+    cacheInventoryTags = function(tagCache, periphName, invSlots)
+        if type(tagCache) ~= "table" or type(invSlots) ~= "table" then return end
+        for _, slot in ipairs(sortedNumericKeys(invSlots)) do
+            local info = invSlots[slot]
+            if info and info.name and tagCache[info.name] == nil then
+                SequencedCore.tagHelpers.ensureItemTags(tagCache, periphName, slot, info.name)
+            end
+        end
+    end,
+    itemMatchesMatcher = function(tagCache, itemName, matcher)
+        if type(itemName) ~= "string" or type(matcher) ~= "string" then return false end
+        if matcher:sub(1, 1) ~= "#" then
+            return itemName == matcher
+        end
+        local tagName = matcher:sub(2)
+        local cached = type(tagCache) == "table" and tagCache[itemName] or nil
+        return type(cached) == "table" and cached[tagName] == true
+    end
+}
 
 return SequencedCore

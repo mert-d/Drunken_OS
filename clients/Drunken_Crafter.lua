@@ -33,6 +33,7 @@ end
 
 local CrafterCore = loadCrafterCore()
 local SequencedCore = nil
+local BasinCore = nil
 
 local function loadSequencedCore()
     if SequencedCore then return SequencedCore end
@@ -57,6 +58,31 @@ local function loadSequencedCore()
         end
     end
     error("Drunken Sequenced Core missing! Could not load lib.sequenced_core: " .. tostring(mod))
+end
+
+local function loadBasinCore()
+    if BasinCore then return BasinCore end
+    local ok, mod = pcall(require, "lib.basin_core")
+    if ok and type(mod) == "table" then BasinCore = mod; return mod end
+
+    local ok2, mod2 = pcall(require, "basin_core")
+    if ok2 and type(mod2) == "table" then BasinCore = mod2; return mod2 end
+
+    if fs and fs.exists then
+        local candidates = {
+            "/lib/basin_core.lua",
+            "lib/basin_core.lua",
+            "/basin_core.lua",
+            "basin_core.lua"
+        }
+        for _, path in ipairs(candidates) do
+            if fs.exists(path) then
+                BasinCore = dofile(path)
+                return BasinCore
+            end
+        end
+    end
+    return nil
 end
 
 local ITEM_SYMBOLS = { "X", "O", "*", "+", "#", "@", "=", "%" }
@@ -1053,29 +1079,65 @@ local function formatSeqStepLabel(stepObj)
     return tostring(stepObj.type or "-")
 end
 
+local function formatBasinSummaryToken(ok, busy)
+    if busy then return "MIX" end
+    if ok then return "OK" end
+    return "--"
+end
+
+local function formatBasinLine(bStat)
+    if not bStat then return "B:N/H/S : --/--/--", colors.lightGray end
+    local nTok = formatBasinSummaryToken(bStat.noneOk, bStat.noneBusy)
+    local hTok = formatBasinSummaryToken(bStat.heatedOk, bStat.heatedBusy)
+    local sTok = formatBasinSummaryToken(bStat.superheatedOk, bStat.superheatedBusy)
+    local txt = string.format("B:N/H/S : %s/%s/%s%s", nTok, hTok, sTok, bStat.tankOk and " +T" or "")
+    local col = colors.lightGray
+    if bStat.noneBusy or bStat.heatedBusy or bStat.superheatedBusy then
+        col = colors.yellow
+    elseif bStat.noneOk or bStat.heatedOk or bStat.superheatedOk then
+        col = colors.lime
+    end
+    return txt, col
+end
+
 local function runSequenced(context)
     context = context or {}
     local SeqMod = loadSequencedCore()
+    local BasinMod = loadBasinCore()
     local parentTerm = context.term or context.parent or term.current()
     local core = context.core or SeqMod.new({ configPath = context.configPath })
+    local basinCore = context.basinCore
+    if not basinCore and BasinMod then
+        basinCore = BasinMod.new({
+            configPath = core.configPath,
+            sharedConfig = core.cfg,
+            tagCache = core.tagCache
+        })
+    end
     core:openBaseBus()
+    if basinCore then basinCore.rednetModemName = core.rednetModemName end
 
     local monitors = findExternalMonitors()
     local uiMode = "MAIN" -- "MAIN" | "CALIBRATE" | "SETTINGS"
+    local showBasinRecipes = false
     local selectedRecipeIdx = 1
     local recipeScroll = 0
     local confirmDeleteName = nil
     local statusToast = (core.autoImportedDefaultCount and core.autoImportedDefaultCount > 0)
         and (tostring(core.autoImportedDefaultCount) .. " sequenced tarif otomatik yuklendi.")
-        or "Sequenced Assembly hazir."
+        or "Sequenced + Basin hazir."
     local running = true
     local switchResult = nil
 
-    -- Calibration state ("DEPLOYER_DEPOT" -> "PRESS_DEPOT" -> "SAW_DEPOT" -> "SPOUT_FLUID" <-> "SPOUT_DEPOT")
+    -- Calibration state:
+    -- "DEPLOYER_DEPOT" -> "PRESS_DEPOT" -> "SAW_DEPOT" -> "SPOUT_FLUID" <-> "SPOUT_DEPOT"
+    -- -> "BASIN_NONE" -> "BASIN_HEATED" -> "BASIN_SUPERHEATED"
     local calStage = "DEPLOYER_DEPOT"
     local calWasPaused = false
     local calDepots = {}
+    local calBasins = {}
     local calBaseline = {}
+    local calBasinBaseline = {}
     local calFluidInput = ""
     local calLastMsg = ""
 
@@ -1090,6 +1152,7 @@ local function runSequenced(context)
     local lastMonSigs = setmetatable({}, { __mode = "k" })
     local stepTimer = nil
     local cachedStat = core:getStationStatus()
+    local cachedBasinStat = basinCore and basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) or nil
 
     local function withBuffer(surf, drawFn)
         if not surf then return end
@@ -1130,23 +1193,29 @@ local function runSequenced(context)
 
     local function getSeqSettingsFields()
         return {
-            { key = "nodeId",        label = "Dugum Adi",      kind = "string", station = false },
-            { key = "inputName",     label = "Input Fici",     kind = "periph", listKey = "inventories",  station = false },
-            { key = "ae2Name",       label = "AE2 Provider",   kind = "periph", listKey = "ae2Providers", station = false },
-            { key = "trashName",     label = "Hurda Fici",     kind = "periph", listKey = "inventories",  station = false, optional = true },
-            { key = "deployer",      label = "Deployer",       kind = "periph", listKey = "deployers",    station = true },
-            { key = "deployerDepot", label = "Deployer Depot", kind = "periph", listKey = "depots",       station = true },
-            { key = "pressDepot",    label = "Press Depot",    kind = "periph", listKey = "depots",       station = true },
-            { key = "sawDepot",      label = "Saw Depot",      kind = "periph", listKey = "depots",       station = true, optional = true },
-            { key = "pollRate",      label = "Kontrol (sn)",   kind = "number", step = 0.05, min = 0.05, max = 2.0, station = false },
-            { key = "stepTimeout",   label = "Zaman Asim(sn)", kind = "number", step = 1.0,  min = 3.0,  max = 120.0, station = false },
-            { key = "rednetEnabled", label = "Base Bus",       kind = "bool",   station = false }
+            { key = "nodeId",        label = "Dugum Adi",      kind = "string" },
+            { key = "inputName",     label = "Input Fici",     kind = "periph", listKey = "inventories" },
+            { key = "inputTankName", label = "Input Tank",     kind = "periph", listKey = "fluidTanks", optional = true },
+            { key = "ae2Name",       label = "AE2 Provider",   kind = "periph", listKey = "ae2Providers" },
+            { key = "trashName",     label = "Hurda Fici",     kind = "periph", listKey = "inventories", optional = true },
+            { key = "deployer",      label = "Deployer",       kind = "periph", listKey = "deployers",   station = true },
+            { key = "deployerDepot", label = "Deployer Depot", kind = "periph", listKey = "depots",      station = true },
+            { key = "pressDepot",    label = "Press Depot",    kind = "periph", listKey = "depots",      station = true },
+            { key = "sawDepot",      label = "Saw Depot",      kind = "periph", listKey = "depots",      station = true, optional = true },
+            { key = "none",          label = "Basin Normal",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
+            { key = "heated",        label = "Basin Heated",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
+            { key = "superheated",   label = "Basin Super",    kind = "periph", listKey = "basins",      basin = true,   optional = true },
+            { key = "pollRate",      label = "Kontrol (sn)",   kind = "number", step = 0.05, min = 0.05, max = 2.0 },
+            { key = "stepTimeout",   label = "Zaman Asim(sn)", kind = "number", step = 1.0,  min = 3.0,  max = 120.0 },
+            { key = "rednetEnabled", label = "Base Bus",       kind = "bool" }
         }
     end
 
     local function getFieldVal(f)
         if f.station then
             return core.cfg.stations and core.cfg.stations[f.key]
+        elseif f.basin then
+            return core.cfg.basins and core.cfg.basins[f.key]
         end
         return core.cfg[f.key]
     end
@@ -1155,6 +1224,9 @@ local function runSequenced(context)
         if f.station then
             core.cfg.stations = core.cfg.stations or {}
             core.cfg.stations[f.key] = val
+        elseif f.basin then
+            core.cfg.basins = core.cfg.basins or {}
+            core.cfg.basins[f.key] = val
         else
             core.cfg[f.key] = val
         end
@@ -1173,24 +1245,36 @@ local function runSequenced(context)
     local function startSeqCalibration()
         calWasPaused = core.paused
         core.paused = true
+        if basinCore then basinCore.paused = true end
         discovered = core:discoverPeripherals()
         calDepots = discovered.depots
+        calBasins = discovered.basins or {}
         local dep = core:autoDetectDeployer(discovered.deployers)
         calLastMsg = dep and ("Deployer bulundu: " .. shortPeriphLabel(dep, 24)) or "Deployer bulunamadi (opsiyonel)"
         calBaseline = core:takeDepotSnapshot(calDepots)
+        calBasinBaseline = basinCore and basinCore:takeBasinSnapshot(calBasins) or {}
         calStage = "DEPLOYER_DEPOT"
         calFluidInput = ""
         uiMode = "CALIBRATE"
-        setToast("Istasyon kalibrasyonu basladi ([S]:Atla)")
+        setToast("Istasyon & Basin kalibrasyonu basladi ([S]:Atla)")
         stepTimer = scheduleStepTimer()
     end
 
     local function finishSeqCalibration(msg)
         uiMode = "MAIN"
         core.paused = calWasPaused
+        if basinCore then basinCore.paused = calWasPaused end
         cachedStat = core:getStationStatus()
-        setToast(msg or "Sequenced kalibrasyon kaydedildi.")
+        if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
+        setToast(msg or "Sequenced + Basin kalibrasyon kaydedildi.")
         stepTimer = scheduleStepTimer()
+    end
+
+    local function getActiveRecipeList()
+        if showBasinRecipes and basinCore then
+            return basinCore:getSortedRecipes()
+        end
+        return core:getSortedRecipes()
     end
 
     local function drawSeqDashboard(surf, isMonitor, sStat, recipes)
@@ -1200,31 +1284,39 @@ local function runSequenced(context)
         surf.clear()
 
         sStat = sStat or cachedStat
-        recipes = recipes or core:getSortedRecipes()
+        local bStat = cachedBasinStat
+        recipes = recipes or getActiveRecipeList()
         if selectedRecipeIdx > #recipes then
             selectedRecipeIdx = math.max(1, #recipes)
         end
 
         local badgeText, badgeFg, badgeBg = seqStatusBadge(core)
+        if badgeText == "[HAZIR]" and basinCore and basinCore:countActiveJobs() > 0 then
+            badgeText, badgeFg, badgeBg = "[MIXING]", colors.black, colors.yellow
+        elseif badgeText == "[HAZIR]" and basinCore and basinCore.lastError then
+            badgeText, badgeFg, badgeBg = "[UYARI]", colors.white, colors.red
+        end
         local job = core.activeJob
+        local totalCombined = core.totalCrafted + (basinCore and basinCore.totalCrafted or 0)
 
         if isMonitor and (w < 40 or h < 14) then
             clearLineAt(surf, 1, colors.blue)
             writeAt(surf, 1, 1, ("SEQ " .. tostring(core.cfg.nodeId)):sub(1, w), colors.white, colors.blue)
-            writeAt(surf, 1, 2, badgeText .. " T:" .. tostring(core.totalCrafted), badgeFg, badgeBg)
+            writeAt(surf, 1, 2, badgeText .. " T:" .. tostring(totalCombined), badgeFg, badgeBg)
             if job then
                 writeAt(surf, 1, 4, tostring(job.recipe.name):sub(1, w), colors.yellow, colors.black)
                 writeAt(surf, 1, 5, string.format("L:%d/%d S:%d/%d", job.loop, job.recipe.loops, job.stepIdx, #job.recipe.sequence), colors.cyan, colors.black)
             else
-                writeAt(surf, 1, 4, "BEKLEMEDE", colors.gray, colors.black)
-                writeAt(surf, 1, 5, ("SON: " .. tostring(core.lastRecipe or "-")):sub(1, w), colors.lightGray, colors.black)
+                local bTxt = formatBasinLine(bStat)
+                writeAt(surf, 1, 4, bTxt:sub(1, w), colors.lime, colors.black)
+                writeAt(surf, 1, 5, ("SON: " .. tostring(core.lastRecipe or (basinCore and basinCore.lastRecipe) or "-")):sub(1, w), colors.lightGray, colors.black)
             end
             return
         end
 
         -- Top Header
         clearLineAt(surf, 1, colors.blue)
-        local title = string.format(" DRUNKEN CRAFTER [%s | SEQUENCED]", tostring(core.cfg.nodeId))
+        local title = string.format(" DRUNKEN CRAFTER [%s | SEQ+BASIN]", tostring(core.cfg.nodeId))
         writeAt(surf, 1, 1, title:sub(1, math.max(1, w - #badgeText - 1)), colors.white, colors.blue)
         writeAt(surf, math.max(2, w - #badgeText), 1, badgeText, badgeFg, badgeBg)
 
@@ -1233,9 +1325,10 @@ local function runSequenced(context)
         local rightX = divX + 2
         local rightW = math.max(10, w - rightX + 1)
 
-        writeAt(surf, 2, 2, "AKTIF MONTAJ HATTI", colors.cyan, colors.black)
+        writeAt(surf, 2, 2, "MONTAJ & BASIN HATTI", colors.cyan, colors.black)
         writeAt(surf, divX, 2, "|", colors.gray, colors.black)
-        writeAt(surf, rightX, 2, string.format("TARIFLER (%d)", #recipes), colors.cyan, colors.black)
+        local recHeader = showBasinRecipes and string.format("BASIN TARIF (%d)", #recipes) or string.format("SEQ TARIF (%d)", #recipes)
+        writeAt(surf, rightX, 2, recHeader:sub(1, rightW), colors.cyan, colors.black)
 
         for r = 3, math.max(3, h - 4) do
             writeAt(surf, divX, r, "|", colors.gray, colors.black)
@@ -1255,20 +1348,38 @@ local function runSequenced(context)
             writeAt(surf, 2, 4, string.format("%s %3d%%", bar, pct):sub(1, leftW - 1), colors.lime, colors.black)
             writeAt(surf, 2, 5, string.format("Loop %d/%d | Adim %d/%d", job.loop, rec.loops, job.stepIdx, #rec.sequence):sub(1, leftW - 1), colors.white, colors.black)
             writeAt(surf, 2, 6, formatSeqStepLabel(rec.sequence[job.stepIdx]):sub(1, leftW - 1), colors.cyan, colors.black)
+        elseif basinCore and basinCore:countActiveJobs() > 0 then
+            local activeLabels = {}
+            for _, hKey in ipairs({ "none", "heated", "superheated" }) do
+                local bj = basinCore.activeJobs[hKey]
+                if bj and bj.recipe then
+                    table.insert(activeLabels, hKey:sub(1, 1):upper() .. ":" .. bj.recipe.name)
+                end
+            end
+            writeAt(surf, 2, 3, "Basin Mixing Aktif:", colors.yellow, colors.black)
+            writeAt(surf, 2, 4, (activeLabels[1] or ""):sub(1, leftW - 1), colors.lime, colors.black)
+            if activeLabels[2] then
+                writeAt(surf, 2, 5, activeLabels[2]:sub(1, leftW - 1), colors.cyan, colors.black)
+            end
+            if activeLabels[3] then
+                writeAt(surf, 2, 6, activeLabels[3]:sub(1, leftW - 1), colors.orange, colors.black)
+            end
         else
             writeAt(surf, 2, 3, "Aktif montaj isi yok.", colors.gray, colors.black)
             writeAt(surf, 2, 4, "[..........]   0%", colors.gray, colors.black)
             writeAt(surf, 2, 5, "AE2 siparisi bekleniyor", colors.lightGray, colors.black)
         end
 
-        -- Left Pane: Station Status Summary
+        -- Left Pane: Station & 3-Basin Status Summary
         writeAt(surf, 2, 8,  string.format("Deployer: %s | Dpt:%s", sStat.deployerOk and "OK" or "--", sStat.deployerDepotOk and "OK" or "--"), (sStat.deployerOk and sStat.deployerDepotOk) and colors.lime or colors.orange, colors.black)
         writeAt(surf, 2, 9,  string.format("Press   : %s | Saw:%s", sStat.pressOk and "OK" or "--", sStat.sawOk and "OK" or "--"), sStat.pressOk and colors.lime or colors.lightGray, colors.black)
         writeAt(surf, 2, 10, string.format("Spout   : %d/%d sivi", sStat.spoutOnline, sStat.spoutCount), sStat.spoutOnline > 0 and colors.cyan or colors.lightGray, colors.black)
-        writeAt(surf, 2, 11, string.format("Input   : %s (%d)", sStat.inputOk and "OK" or "YOK", sStat.inputCount), sStat.inputOk and colors.lime or colors.red, colors.black)
+        local basinLineTxt, basinLineCol = formatBasinLine(bStat)
+        writeAt(surf, 2, 11, basinLineTxt:sub(1, leftW - 1), basinLineCol, colors.black)
+        writeAt(surf, 2, 12, string.format("Input   : %s (%d)", sStat.inputOk and "OK" or "YOK", sStat.inputCount), sStat.inputOk and colors.lime or colors.red, colors.black)
         local ae2Line = sStat.ae2IsDirectSide and "AE2: YON! Modem tak"
             or string.format("AE2:%s | Hurda:%s", sStat.ae2Ok and "OK" or "YOK", sStat.trashOk and "OK" or "AE2")
-        writeAt(surf, 2, 12, ae2Line:sub(1, leftW - 1), sStat.ae2IsDirectSide and colors.red or (sStat.ae2Ok and colors.cyan or colors.orange), colors.black)
+        writeAt(surf, 2, 13, ae2Line:sub(1, leftW - 1), sStat.ae2IsDirectSide and colors.red or (sStat.ae2Ok and colors.cyan or colors.orange), colors.black)
 
         -- Right Pane: Recipe List
         local maxRecipeRows = math.max(3, math.min(6, h - 10))
@@ -1296,20 +1407,23 @@ local function runSequenced(context)
         end
 
         local infoY = 10
+        local lastActStr = (basinCore and basinCore:countActiveJobs() > 0 and basinCore.lastAction) or core.lastAction or "-"
         writeAt(surf, rightX, infoY, "SON ISLEM:", colors.yellow, colors.black)
-        writeAt(surf, rightX, infoY + 1, tostring(core.lastAction or "-"):sub(1, rightW), colors.white, colors.black)
-        writeAt(surf, rightX, infoY + 2, string.format("Urt:%d Hrd:%d Bus:%s", core.totalCrafted, core.totalScraps or 0, sStat.baseBusOpen and "ACIK" or "YOK"):sub(1, rightW), colors.lightGray, colors.black)
+        writeAt(surf, rightX, infoY + 1, tostring(lastActStr):sub(1, rightW), colors.white, colors.black)
+        writeAt(surf, rightX, infoY + 2, string.format("Urt:%d+%d Hrd:%d Bus:%s",
+            core.totalCrafted, basinCore and basinCore.totalCrafted or 0, core.totalScraps or 0, sStat.baseBusOpen and "ACIK" or "YOK"):sub(1, rightW), colors.lightGray, colors.black)
 
         if h >= 15 then
             writeAt(surf, 2, h - 3, string.rep("-", w - 2), colors.gray, colors.black)
         end
         if h >= 14 then
-            local toastColor = core.lastError and colors.red or colors.yellow
-            local toastStr = core.lastError and ("HATA: " .. tostring(core.lastError)) or statusToast
+            local activeErr = core.lastError or (basinCore and basinCore.lastError)
+            local toastColor = activeErr and colors.red or colors.yellow
+            local toastStr = activeErr and ("HATA: " .. tostring(activeErr)) or statusToast
             writeAt(surf, 2, h - 2, (">> " .. toastStr):sub(1, w - 2), toastColor, colors.black)
         end
         if not isMonitor then
-            writeAt(surf, 2, h - 1, "[P]:Duraklat [C]:Istasyon Kalibre [I]:Tarif Yukle", colors.cyan, colors.black)
+            writeAt(surf, 2, h - 1, "[P]:Duraklat [C]:Kalibre [Tab]:Liste [I]:Yukle", colors.cyan, colors.black)
             writeAt(surf, 2, h,     "[S]:Ayar/Mod [X]:Isi Sifirla [D]:Sil [Q]:Cik", colors.lightGray, colors.black)
         end
     end
@@ -1320,46 +1434,54 @@ local function runSequenced(context)
         surf.clear()
 
         clearLineAt(surf, 1, colors.blue)
-        writeAt(surf, 2, 1, "SEQUENCED ISTASYON KALIBRASYON SIHIRBAZI", colors.white, colors.blue)
+        writeAt(surf, 2, 1, "SEQUENCED + BASIN KALIBRASYON SIHIRBAZI", colors.white, colors.blue)
 
         local st = core.cfg.stations or {}
-        writeAt(surf, 2, 3, "Deployer      : " .. shortPeriphLabel(st.deployer or "", 28), st.deployer and colors.lime or colors.orange, colors.black)
-        writeAt(surf, 2, 4, "Deployer Depot: " .. shortPeriphLabel(st.deployerDepot or "", 28), st.deployerDepot and colors.lime or colors.gray, colors.black)
-        writeAt(surf, 2, 5, "Press Depot   : " .. shortPeriphLabel(st.pressDepot or "", 28), st.pressDepot and colors.lime or colors.gray, colors.black)
-        writeAt(surf, 2, 6, "Saw Depot     : " .. shortPeriphLabel(st.sawDepot or "", 28), st.sawDepot and colors.lime or colors.gray, colors.black)
+        local bs = core.cfg.basins or {}
+        writeAt(surf, 2, 3, "Deployer/Dpt  : " .. shortPeriphLabel(st.deployer or "-", 13) .. " / " .. shortPeriphLabel(st.deployerDepot or "-", 13), st.deployerDepot and colors.lime or colors.gray, colors.black)
+        writeAt(surf, 2, 4, "Press / Saw   : " .. shortPeriphLabel(st.pressDepot or "-", 13) .. " / " .. shortPeriphLabel(st.sawDepot or "-", 13), st.pressDepot and colors.lime or colors.gray, colors.black)
 
         local spoutList = {}
         for fl, dp in pairs(st.spouts or {}) do
-            table.insert(spoutList, fl:gsub("^[^:]+:", "") .. "->" .. shortPeriphLabel(dp, 10))
+            table.insert(spoutList, fl:gsub("^[^:]+:", "") .. "->" .. shortPeriphLabel(dp, 9))
         end
         table.sort(spoutList)
-        writeAt(surf, 2, 7, ("Spoutlar      : " .. (#spoutList > 0 and table.concat(spoutList, ", ") or "(Yok)")):sub(1, w - 2), colors.cyan, colors.black)
+        writeAt(surf, 2, 5, ("Spoutlar      : " .. (#spoutList > 0 and table.concat(spoutList, ", ") or "(Yok)")):sub(1, w - 2), colors.cyan, colors.black)
+        writeAt(surf, 2, 6, string.format("Basin N/H/S   : %s / %s / %s",
+            shortPeriphLabel(bs.none or "-", 9), shortPeriphLabel(bs.heated or "-", 9), shortPeriphLabel(bs.superheated or "-", 9)):sub(1, w - 2),
+            (bs.none or bs.heated or bs.superheated) and colors.lime or colors.gray, colors.black)
 
-        writeAt(surf, 2, 9, string.rep("-", w - 2), colors.gray, colors.black)
+        writeAt(surf, 2, 8, string.rep("-", w - 2), colors.gray, colors.black)
         if calStage == "DEPLOYER_DEPOT" then
-            writeAt(surf, 2, 10, "ADIM 1/4: Deployer altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 1/7: Deployer altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "PRESS_DEPOT" then
-            writeAt(surf, 2, 10, "ADIM 2/4: Press altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 2/7: Press altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "SAW_DEPOT" then
-            writeAt(surf, 2, 10, "ADIM 3/4: Saw altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 3/7: Saw altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "SPOUT_FLUID" then
-            writeAt(surf, 2, 10, "ADIM 4/4: Spout Sivi ID yazin (Bitirmek: bos Enter):", colors.yellow, colors.black)
-            clearLineAt(surf, 11, colors.gray)
-            writeAt(surf, 2, 11, ("> " .. calFluidInput .. "_"):sub(1, w - 2), colors.white, colors.gray)
-            writeAt(surf, 2, 12, "Ornek: minecraft:lava veya minecraft:water", colors.lightGray, colors.black)
+            writeAt(surf, 2, 9, "ADIM 4/7: Spout Sivi ID (Basin adimina gec: bos Enter):", colors.yellow, colors.black)
+            clearLineAt(surf, 10, colors.gray)
+            writeAt(surf, 2, 10, ("> " .. calFluidInput .. "_"):sub(1, w - 2), colors.white, colors.gray)
+            writeAt(surf, 2, 11, "Ornek: minecraft:lava (Bossa Basin adimina gecer)", colors.lightGray, colors.black)
         elseif calStage == "SPOUT_DEPOT" then
-            writeAt(surf, 2, 10, ("SIVI [" .. calFluidInput .. "] Spout Depot'a 1 blok koyun"):sub(1, w - 2), colors.yellow, colors.black)
+            writeAt(surf, 2, 9, ("SIVI [" .. calFluidInput .. "] Spout Depot'a 1 blok koyun"):sub(1, w - 2), colors.yellow, colors.black)
+        elseif calStage == "BASIN_NONE" then
+            writeAt(surf, 2, 9, "ADIM 5/7: Normal (Isisiz) Basin icine 1 blok koyun", colors.yellow, colors.black)
+        elseif calStage == "BASIN_HEATED" then
+            writeAt(surf, 2, 9, "ADIM 6/7: Heated (Turuncu Burner) Basin'e 1 blok koyun", colors.orange, colors.black)
+        elseif calStage == "BASIN_SUPERHEATED" then
+            writeAt(surf, 2, 9, "ADIM 7/7: Superheated (Mavi Alev) Basin'e 1 blok koyun", colors.cyan, colors.black)
         end
 
         if calLastMsg ~= "" then
-            writeAt(surf, 2, 14, calLastMsg:sub(1, w - 2), colors.lime, colors.black)
+            writeAt(surf, 2, 13, calLastMsg:sub(1, w - 2), colors.lime, colors.black)
         end
-        writeAt(surf, 2, 15, string.format("Agdaki Depot Sayisi: %d", #calDepots), colors.lightGray, colors.black)
+        writeAt(surf, 2, 15, string.format("Ag: %d Depot | %d Basin", #calDepots, #calBasins), colors.lightGray, colors.black)
         writeAt(surf, 2, h - 1, statusToast:sub(1, w - 2), colors.yellow, colors.black)
         if calStage == "SPOUT_FLUID" then
-            writeAt(surf, 2, h, "[Enter]:Onayla/Bitir | [Backspace]:Sil | [Esc]:Cik", colors.lightGray, colors.black)
+            writeAt(surf, 2, h, "[Enter]:Onayla/Basin'e Gec | [Backspace]:Sil | [Esc]:Cik", colors.lightGray, colors.black)
         else
-            writeAt(surf, 2, h, "[S]:Bu Istasyonu Atla | [Esc/Q]:Kaydet ve Bitir", colors.lightGray, colors.black)
+            writeAt(surf, 2, h, "[S]:Bu Adimi Atla | [Esc/Q]:Kaydet ve Bitir", colors.lightGray, colors.black)
         end
     end
 
@@ -1401,41 +1523,56 @@ local function runSequenced(context)
         if fullVal == "" then fullVal = "(Secilmedi)" end
         writeAt(surf, 2, h - 4, ("SECILI: " .. fullVal):sub(1, w - 2), colors.cyan, colors.black)
 
-        writeAt(surf, 2, h - 3, string.format("Ag: %d Deployer | %d Depot | %d Depo | %d AE2",
-            #discovered.deployers, #discovered.depots, #discovered.inventories, #discovered.ae2Providers):sub(1, w - 2), colors.lightGray, colors.black)
+        writeAt(surf, 2, h - 3, string.format("Ag:%d Dpl|%d Dpt|%d Basin|%d Tank|%d Depo|%d AE2",
+            #discovered.deployers, #discovered.depots, #(discovered.basins or {}), #(discovered.fluidTanks or {}),
+            #discovered.inventories, #discovered.ae2Providers):sub(1, w - 2), colors.lightGray, colors.black)
         if SeqMod.isDirectSide(core.cfg.ae2Name) then
             writeAt(surf, 2, h - 2, "UYARI: Pattern Provider'a Wired Modem takin!", colors.red, colors.black)
         else
             writeAt(surf, 2, h - 2, statusToast:sub(1, w - 2), colors.yellow, colors.black)
         end
         writeAt(surf, 2, h - 1, "[Up/Dn]:Sec [Lt/Rt]:Degis [Enter]:Yaz [Del]:Temizle", colors.cyan, colors.black)
-        writeAt(surf, 2, h,     "[R]:Tara [M]:Mechanical Moda Gec [Esc/Q]:Don", colors.lightGray, colors.black)
+        writeAt(surf, 2, h,     "[R]:Tara [M]:Basin/Mech Mod [Esc/Q]:Don", colors.lightGray, colors.black)
     end
 
     local function computeSeqDashSig(sStat, recipes, includeTerm)
         local job = core.activeJob
+        local bStat = cachedBasinStat
         local parts = {
             tostring(core.cfg.nodeId),
             tostring(core:getEffectiveStatus()),
             tostring(core.totalCrafted), tostring(core.totalScraps),
+            tostring(basinCore and basinCore.totalCrafted or 0),
             tostring(core.lastRecipe), tostring(core.lastAction),
+            tostring(basinCore and basinCore.lastAction or ""),
             tostring(sStat.inputOk), tostring(sStat.inputCount),
             tostring(sStat.ae2Ok), tostring(sStat.ae2IsDirectSide), tostring(sStat.trashOk),
             tostring(sStat.deployerOk), tostring(sStat.deployerDepotOk),
             tostring(sStat.pressOk), tostring(sStat.sawOk),
             tostring(sStat.spoutOnline), tostring(sStat.spoutCount),
             tostring(sStat.baseBusOpen),
+            tostring(bStat and bStat.noneOk), tostring(bStat and bStat.heatedOk), tostring(bStat and bStat.superheatedOk),
+            tostring(bStat and bStat.noneBusy), tostring(bStat and bStat.heatedBusy), tostring(bStat and bStat.superheatedBusy),
+            tostring(bStat and bStat.tankOk),
             tostring(#recipes)
         }
         if job and job.recipe then
             parts[#parts + 1] = tostring(job.recipe.name)
             parts[#parts + 1] = tostring(job.loop) .. ":" .. tostring(job.stepIdx) .. ":" .. tostring(job.state)
         end
+        if basinCore then
+            for _, hk in ipairs({ "none", "heated", "superheated" }) do
+                local bj = basinCore.activeJobs[hk]
+                parts[#parts + 1] = bj and bj.recipe and (hk .. "=" .. tostring(bj.recipe.name)) or ""
+            end
+        end
         if includeTerm then
+            parts[#parts + 1] = tostring(showBasinRecipes)
             parts[#parts + 1] = tostring(selectedRecipeIdx)
             parts[#parts + 1] = tostring(recipeScroll)
             parts[#parts + 1] = tostring(confirmDeleteName)
             parts[#parts + 1] = tostring(core.lastError)
+            parts[#parts + 1] = tostring(basinCore and basinCore.lastError or "")
             parts[#parts + 1] = tostring(statusToast)
         end
         return table.concat(parts, "|")
@@ -1446,10 +1583,13 @@ local function runSequenced(context)
             return "SEQ_MAIN|" .. computeSeqDashSig(sStat, recipes, true)
         elseif uiMode == "CALIBRATE" then
             local st = core.cfg.stations or {}
+            local bs = core.cfg.basins or {}
             local parts = {
                 "SEQ_CAL", calStage, calFluidInput, calLastMsg, statusToast,
-                tostring(#calDepots), tostring(st.deployer), tostring(st.deployerDepot),
-                tostring(st.pressDepot), tostring(st.sawDepot)
+                tostring(#calDepots), tostring(#calBasins),
+                tostring(st.deployer), tostring(st.deployerDepot),
+                tostring(st.pressDepot), tostring(st.sawDepot),
+                tostring(bs.none), tostring(bs.heated), tostring(bs.superheated)
             }
             for k, v in pairs(st.spouts or {}) do
                 parts[#parts + 1] = tostring(k) .. "=" .. tostring(v)
@@ -1460,6 +1600,7 @@ local function runSequenced(context)
                 "SEQ_SET", tostring(settingsCursor), tostring(settingsEditing),
                 tostring(settingsBuffer), tostring(statusToast),
                 tostring(#discovered.deployers), tostring(#discovered.depots),
+                tostring(#(discovered.basins or {})), tostring(#(discovered.fluidTanks or {})),
                 tostring(#discovered.inventories), tostring(#discovered.ae2Providers)
             }
             for _, f in ipairs(getSeqSettingsFields()) do
@@ -1473,7 +1614,7 @@ local function runSequenced(context)
     local function renderMonitorsOnly(force, sStat, recipes)
         if #monitors == 0 then return end
         sStat = sStat or cachedStat
-        recipes = recipes or core:getSortedRecipes()
+        recipes = recipes or getActiveRecipeList()
         local mSig = computeSeqDashSig(sStat, recipes, false)
         for _, mon in ipairs(monitors) do
             if force or lastMonSigs[mon] ~= mSig then
@@ -1488,9 +1629,12 @@ local function runSequenced(context)
     local function renderAll(force, refreshStat)
         if refreshStat then
             cachedStat = core.lastStationStatus or core:getStationStatus()
+            if basinCore then
+                cachedBasinStat = basinCore.lastBasinStatus or basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk)
+            end
         end
         local sStat = cachedStat
-        local recipes = core:getSortedRecipes()
+        local recipes = getActiveRecipeList()
         local tSig = computeSeqTermSig(sStat, recipes)
         if force or tSig ~= lastTermSig then
             lastTermSig = tSig
@@ -1507,37 +1651,73 @@ local function runSequenced(context)
         renderMonitorsOnly(force, sStat, recipes)
     end
 
-    local function advanceCalStageAfterDepot(matchedDepot)
+    local function isBasinCalStage(stg)
+        return stg == "BASIN_NONE" or stg == "BASIN_HEATED" or stg == "BASIN_SUPERHEATED"
+    end
+
+    local function advanceCalStage(matchedPeriph)
         core.cfg.stations = core.cfg.stations or {}
+        core.cfg.basins = core.cfg.basins or {}
         if calStage == "DEPLOYER_DEPOT" then
-            if matchedDepot then core.cfg.stations.deployerDepot = matchedDepot; core:saveConfig() end
+            if matchedPeriph then core.cfg.stations.deployerDepot = matchedPeriph; core:saveConfig() end
             calStage = "PRESS_DEPOT"
         elseif calStage == "PRESS_DEPOT" then
-            if matchedDepot then core.cfg.stations.pressDepot = matchedDepot; core:saveConfig() end
+            if matchedPeriph then core.cfg.stations.pressDepot = matchedPeriph; core:saveConfig() end
             calStage = "SAW_DEPOT"
         elseif calStage == "SAW_DEPOT" then
-            if matchedDepot then core.cfg.stations.sawDepot = matchedDepot; core:saveConfig() end
+            if matchedPeriph then core.cfg.stations.sawDepot = matchedPeriph; core:saveConfig() end
             calStage = "SPOUT_FLUID"
             calFluidInput = ""
         elseif calStage == "SPOUT_DEPOT" then
-            if matchedDepot and calFluidInput ~= "" then
+            if matchedPeriph and calFluidInput ~= "" then
                 core.cfg.stations.spouts = core.cfg.stations.spouts or {}
-                core.cfg.stations.spouts[calFluidInput] = matchedDepot
+                core.cfg.stations.spouts[calFluidInput] = matchedPeriph
                 core:saveConfig()
             end
             calStage = "SPOUT_FLUID"
             calFluidInput = ""
+        elseif calStage == "BASIN_NONE" then
+            if matchedPeriph then core.cfg.basins.none = matchedPeriph; core:saveConfig() end
+            calStage = "BASIN_HEATED"
+        elseif calStage == "BASIN_HEATED" then
+            if matchedPeriph then core.cfg.basins.heated = matchedPeriph; core:saveConfig() end
+            calStage = "BASIN_SUPERHEATED"
+        elseif calStage == "BASIN_SUPERHEATED" then
+            if matchedPeriph then core.cfg.basins.superheated = matchedPeriph; core:saveConfig() end
+            finishSeqCalibration("Sequenced + 3 Basin kalibrasyonu tamamlandi!")
+        end
+    end
+
+    local function stepBasinCoRunner()
+        if not basinCore or core.paused then return end
+        if basinCore:hasAnyConfiguredBasin() or basinCore:countActiveJobs() > 0 then
+            local bRes = basinCore:step({ reservedMatchers = core:getRemainingReservedMatchers() })
+            if bRes and bRes.action == "FINISHED" then
+                setToast("Basin tamamlandi: " .. tostring(bRes.recipe))
+            elseif bRes and (bRes.action == "TIMEOUT" or bRes.action == "MISSING_BASIN" or bRes.action == "ERROR") and bRes.error then
+                setToast("BASIN: " .. tostring(bRes.error))
+            end
+            cachedBasinStat = basinCore.lastBasinStatus
         end
     end
 
     local function handleTick()
         if uiMode == "CALIBRATE" then
-            if calStage ~= "SPOUT_FLUID" then
+            if isBasinCalStage(calStage) then
+                if basinCore and #calBasins > 0 then
+                    local matchedB = basinCore:calibrateBasinTarget(calBasins, calBasinBaseline, true)
+                    if matchedB then
+                        calLastMsg = "[OK] " .. calStage .. " -> " .. shortPeriphLabel(matchedB, 22)
+                        setToast(calLastMsg)
+                        advanceCalStage(matchedB)
+                    end
+                end
+            elseif calStage ~= "SPOUT_FLUID" then
                 local matched = core:calibrateDepotTarget(calDepots, calBaseline, true)
                 if matched then
                     calLastMsg = "[OK] " .. calStage .. " -> " .. shortPeriphLabel(matched, 22)
                     setToast(calLastMsg)
-                    advanceCalStageAfterDepot(matched)
+                    advanceCalStage(matched)
                 end
             end
             core:maybeBroadcastHeartbeat()
@@ -1546,6 +1726,7 @@ local function runSequenced(context)
             if not core.paused then
                 core:step()
                 cachedStat = core.lastStationStatus or cachedStat
+                stepBasinCoRunner()
             end
             core:maybeBroadcastHeartbeat()
             renderMonitorsOnly(false, cachedStat)
@@ -1559,6 +1740,10 @@ local function runSequenced(context)
                 setToast("HATA: " .. tostring(res.error))
             end
             cachedStat = core.lastStationStatus or core:getStationStatus()
+            stepBasinCoRunner()
+            if basinCore and not basinCore.lastBasinStatus then
+                cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk)
+            end
             core:maybeBroadcastHeartbeat()
             renderAll(false, false)
         end
@@ -1580,8 +1765,11 @@ local function runSequenced(context)
             monitors = findExternalMonitors()
             discovered = core:discoverPeripherals()
             calDepots = discovered.depots
+            calBasins = discovered.basins or {}
             core:openBaseBus()
+            if basinCore then basinCore.rednetModemName = core.rednetModemName end
             cachedStat = core:getStationStatus()
+            if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
             renderAll(true, false)
         elseif ev == "char" then
             if uiMode == "CALIBRATE" and calStage == "SPOUT_FLUID" then
@@ -1599,7 +1787,13 @@ local function runSequenced(context)
                     if key == keys.enter or key == keys.numPadEnter then
                         local trimmed = (calFluidInput:gsub("^%s+", ""):gsub("%s+$", ""))
                         if trimmed == "" then
-                            finishSeqCalibration("Istasyon kalibrasyonu tamamlandi!")
+                            if basinCore and #calBasins > 0 then
+                                calBasinBaseline = basinCore:takeBasinSnapshot(calBasins)
+                                calStage = "BASIN_NONE"
+                                setToast("Normal (Isisiz) Basin icine 1 blok koyun ([S]:Atla)")
+                            else
+                                finishSeqCalibration("Istasyon kalibrasyonu tamamlandi!")
+                            end
                         else
                             calFluidInput = trimmed
                             calBaseline = core:takeDepotSnapshot(calDepots)
@@ -1614,7 +1808,7 @@ local function runSequenced(context)
                 else
                     if key == keys.s then
                         calLastMsg = "[ATLANDI] " .. calStage
-                        advanceCalStageAfterDepot(nil)
+                        advanceCalStage(nil)
                     elseif key == keys.escape or key == keys.q then
                         finishSeqCalibration("Kalibrasyon kaydedilip cikildi.")
                     end
@@ -1642,6 +1836,7 @@ local function runSequenced(context)
                             end
                             core:saveConfig()
                             cachedStat = core:getStationStatus()
+                            if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
                             setToast("Ayar kaydedildi: " .. f.label)
                         end
                         settingsEditing = false
@@ -1662,18 +1857,21 @@ local function runSequenced(context)
                         setFieldVal(f, nil)
                         core:saveConfig()
                         cachedStat = core:getStationStatus()
+                        if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
                         setToast(f.label .. " temizlendi.")
                     elseif keys.m and key == keys.m then
-                        core.cfg.mode = "MECHANICAL"
+                        local nextMode = BasinMod and "BASIN" or "MECHANICAL"
+                        core.cfg.mode = nextMode
                         if fs and fs.open and textutils and textutils.serialize then
                             local fOut = fs.open(core.configPath, "w")
                             if fOut then fOut.write(textutils.serialize(core.cfg)); fOut.close() end
                         end
-                        switchResult = "SWITCH_MECHANICAL"
+                        switchResult = (nextMode == "BASIN") and "SWITCH_BASIN" or "SWITCH_MECHANICAL"
                         running = false
                     elseif key == keys.escape or key == keys.q then
                         uiMode = "MAIN"
                         cachedStat = core:getStationStatus()
+                        if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
                         setToast("Ayarlar kaydedildi.")
                     elseif key == keys.enter or key == keys.numPadEnter then
                         if f then
@@ -1694,6 +1892,7 @@ local function runSequenced(context)
                                 setFieldVal(f, cycleOption(getFieldVal(f), opts, dir))
                                 core:saveConfig()
                                 cachedStat = core:getStationStatus()
+                                if basinCore then cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk) end
                             else
                                 setToast("Uygun cihaz bulunamadi!")
                             end
@@ -1713,26 +1912,36 @@ local function runSequenced(context)
                 renderAll(false, false)
 
             else
-                -- MAIN SEQUENCED KEYS
-                local recipes = core:getSortedRecipes()
+                -- MAIN SEQUENCED + BASIN KEYS
+                local recipes = getActiveRecipeList()
                 if key ~= keys.d then confirmDeleteName = nil end
 
                 if key == keys.q then
                     running = false
+                elseif keys.tab and key == keys.tab and basinCore then
+                    showBasinRecipes = not showBasinRecipes
+                    selectedRecipeIdx = 1
+                    recipeScroll = 0
+                    setToast(showBasinRecipes and "Basin Mixing tarif listesi" or "Sequenced tarif listesi")
                 elseif key == keys.p then
                     core.paused = not core.paused
-                    if not core.paused then core.lastError = nil end
+                    if basinCore then basinCore.paused = core.paused end
+                    if not core.paused then
+                        core.lastError = nil
+                        if basinCore then basinCore.lastError = nil end
+                    end
                     core.status = core.paused and "PAUSED" or (core.activeJob and "CRAFTING" or "IDLE")
-                    setToast(core.paused and "Sequenced hat DURAKLATILDI." or "Sequenced hat AKTIF.")
+                    setToast(core.paused and "Sequenced + Basin DURAKLATILDI." or "Sequenced + Basin AKTIF.")
                     core:broadcastTelemetry()
                 elseif key == keys.c then
                     startSeqCalibration()
                 elseif keys.i and key == keys.i then
-                    local imported, errImp = core:importDefaultRecipes({ overwrite = false })
-                    if errImp then
-                        setToast("Hata: " .. tostring(errImp))
-                    elseif imported > 0 then
-                        setToast(tostring(imported) .. " sequenced tarif yuklendi.")
+                    local impS, errS = core:importDefaultRecipes({ overwrite = false })
+                    local impB = basinCore and basinCore:importDefaultRecipes({ overwrite = false }) or 0
+                    if errS and impB == 0 then
+                        setToast("Hata: " .. tostring(errS))
+                    elseif (impS + impB) > 0 then
+                        setToast(string.format("%d Seq + %d Basin tarif yuklendi.", impS, impB))
                     else
                         setToast("Tum varsayilan tarifler zaten yuklu.")
                     end
@@ -1742,12 +1951,17 @@ local function runSequenced(context)
                     uiMode = "SETTINGS"
                 elseif keys.x and key == keys.x then
                     core:resetActiveJob()
-                    setToast("Aktif montaj isi sifirlandi.")
+                    if basinCore then basinCore:resetActiveJobs() end
+                    setToast("Aktif montaj ve Basin isleri sifirlandi.")
                 elseif key == keys.d then
                     local sel = recipes[selectedRecipeIdx]
                     if sel then
                         if confirmDeleteName == sel.name then
-                            core:deleteRecipe(sel.name)
+                            if showBasinRecipes and basinCore then
+                                basinCore:deleteRecipe(sel.name)
+                            else
+                                core:deleteRecipe(sel.name)
+                            end
                             confirmDeleteName = nil
                             setToast("Tarif silindi: " .. sel.name)
                         else
@@ -1778,6 +1992,23 @@ local function runSequenced(context)
 end
 
 --==============================================================================
+-- Standalone 3-Heat Basin & Mixer TUI (BASIN Mode)
+--==============================================================================
+
+local function runBasin(context)
+    local BasinMod = assert(loadBasinCore(), "Drunken Basin Core missing! Could not load lib.basin_core")
+    return BasinMod.runStandaloneTui({
+        setColors = setColors,
+        clearLineAt = clearLineAt,
+        writeAt = writeAt,
+        shortPeriphLabel = shortPeriphLabel,
+        findExternalMonitors = findExternalMonitors,
+        seqStatusBadge = seqStatusBadge,
+        formatBasinLine = formatBasinLine
+    }, context)
+end
+
+--==============================================================================
 -- Unified Mode Router & First-Run Mode Selection Wizard
 --==============================================================================
 
@@ -1797,8 +2028,9 @@ local function readSavedMode(configPath)
     pcall(f.close)
     if okR and type(raw) == "string" and #raw > 0 then
         local okU, tbl = pcall(textutils.unserialize, raw)
-        if okU and type(tbl) == "table" and tbl.mode == "SEQUENCED" then
-            return "SEQUENCED", true
+        if okU and type(tbl) == "table" then
+            if tbl.mode == "SEQUENCED" then return "SEQUENCED", true end
+            if tbl.mode == "BASIN" then return "BASIN", true end
         end
     end
     -- Golden Rule: Existing config without `mode` defaults seamlessly to MECHANICAL
@@ -1811,13 +2043,15 @@ local function runModeSelectionWizard(parentTerm, configPath)
     clearLineAt(parentTerm, 1, colors.blue)
     writeAt(parentTerm, 2, 1, "DRUNKEN CRAFTER v2 - ILK KURULUM MOD SECIMI", colors.white, colors.blue)
 
-    writeAt(parentTerm, 2, 4, "Bu bilgisayarin calisma modunu secin:", colors.yellow, colors.black)
-    writeAt(parentTerm, 3, 6, "[1] Mechanical Crafter (5x5 / 3x3 Duvar)", colors.lime, colors.black)
-    writeAt(parentTerm, 5, 7, "AE2 + Create 25'li Mechanical Crafter duvari", colors.lightGray, colors.black)
-    writeAt(parentTerm, 3, 9, "[2] Sequenced Assembly (Bantsiz Coklu Depot)", colors.cyan, colors.black)
-    writeAt(parentTerm, 5, 10, "Deployer / Press / Saw / Spout Depot istasyonu", colors.lightGray, colors.black)
-    writeAt(parentTerm, 2, 13, "(Daha sonra [S] Ayarlar -> [M] ile degistirebilirsiniz)", colors.gray, colors.black)
-    writeAt(parentTerm, 2, 15, "[1]:Mechanical | [2]:Sequenced | [Q]:Cikis", colors.white, colors.black)
+    writeAt(parentTerm, 2, 3, "Bu bilgisayarin calisma modunu secin:", colors.yellow, colors.black)
+    writeAt(parentTerm, 3, 5, "[1] Mechanical Crafter (5x5 / 3x3 Duvar)", colors.lime, colors.black)
+    writeAt(parentTerm, 5, 6, "AE2 + Create 25'li Mechanical Crafter duvari", colors.lightGray, colors.black)
+    writeAt(parentTerm, 3, 8, "[2] Sequenced + Basin & Mixer (Birlesik)", colors.cyan, colors.black)
+    writeAt(parentTerm, 5, 9, "Coklu Depot montaj + 3 Isi Basin paralel uretim", colors.lightGray, colors.black)
+    writeAt(parentTerm, 3, 11, "[3] Sadece Basin & Mixer (3 Isi Seviyesi)", colors.orange, colors.black)
+    writeAt(parentTerm, 5, 12, "Normal / Heated / Superheated Basin otomasyonu", colors.lightGray, colors.black)
+    writeAt(parentTerm, 2, 15, "(Daha sonra [S] Ayarlar -> [M] ile degistirebilirsiniz)", colors.gray, colors.black)
+    writeAt(parentTerm, 2, 17, "[1]:Mech | [2]:Seq+Basin | [3]:Basin | [Q]:Cikis", colors.white, colors.black)
 
     while true do
         local ev, p1 = os.pullEvent()
@@ -1833,6 +2067,12 @@ local function runModeSelectionWizard(parentTerm, configPath)
                 s.cfg.mode = "SEQUENCED"
                 s:saveConfig()
                 return "SEQUENCED"
+            elseif (keys.three and p1 == keys.three) or (keys.numPad3 and p1 == keys.numPad3) then
+                local BasinMod = assert(loadBasinCore(), "lib.basin_core missing")
+                local b = BasinMod.new({ configPath = configPath, autoLoad = true })
+                b.cfg.mode = "BASIN"
+                b:saveConfig()
+                return "BASIN"
             elseif p1 == keys.q then
                 setColors(parentTerm, colors.white, colors.black)
                 parentTerm.clear()
@@ -1851,6 +2091,12 @@ local function runModeSelectionWizard(parentTerm, configPath)
                 s.cfg.mode = "SEQUENCED"
                 s:saveConfig()
                 return "SEQUENCED"
+            elseif p1 == "3" then
+                local BasinMod = assert(loadBasinCore(), "lib.basin_core missing")
+                local b = BasinMod.new({ configPath = configPath, autoLoad = true })
+                b.cfg.mode = "BASIN"
+                b:saveConfig()
+                return "BASIN"
             elseif p1 == "q" or p1 == "Q" then
                 setColors(parentTerm, colors.white, colors.black)
                 parentTerm.clear()
@@ -1864,13 +2110,16 @@ local function runModeSelectionWizard(parentTerm, configPath)
 end
 
 local function resolveInitialMode(context, parentTerm, configPath)
-    if context.mode == "SEQUENCED" or context.mode == "MECHANICAL" then
+    if context.mode == "SEQUENCED" or context.mode == "MECHANICAL" or context.mode == "BASIN" then
         return context.mode
     end
     if context.core then
         if context.core.NODE_TYPE == "SEQUENCED_ASSEMBLER"
             or (context.core.cfg and context.core.cfg.mode == "SEQUENCED") then
             return "SEQUENCED"
+        elseif context.core.NODE_TYPE == "BASIN_MIXER"
+            or (context.core.cfg and context.core.cfg.mode == "BASIN") then
+            return "BASIN"
         end
         return "MECHANICAL"
     end
@@ -1895,12 +2144,17 @@ local function run(context)
         local res
         if activeMode == "SEQUENCED" then
             res = runSequenced(runCtx)
+        elseif activeMode == "BASIN" then
+            res = runBasin(runCtx)
         else
             res = runMechanical(runCtx)
         end
         runCtx.core = nil
+        runCtx.basinCore = nil
         if res == "SWITCH_SEQUENCED" then
             activeMode = "SEQUENCED"
+        elseif res == "SWITCH_BASIN" then
+            activeMode = "BASIN"
         elseif res == "SWITCH_MECHANICAL" then
             activeMode = "MECHANICAL"
         else
@@ -1917,5 +2171,6 @@ return {
     run = run,
     runMechanical = runMechanical,
     runSequenced = runSequenced,
+    runBasin = runBasin,
     resolveInitialMode = resolveInitialMode
 }

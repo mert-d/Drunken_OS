@@ -1,0 +1,920 @@
+{
+  ["ae2:fluix_crystal"] = {
+    name = "Fluix Crystal",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["#c:dusts/redstone"] = 1, ["#c:gems/quartz"] = 1, ["ae2:charged_certus_quartz_crystal"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 250 },
+    results = { { item = "ae2:fluix_crystal", count = 2 } },
+    fluidResults = {  }
+  },
+  ["apprenticecodex:arcane_propellant_charge"] = {
+    name = "Arcane Propellant Charge",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["irons_spellbooks:arcane_essence"] = 1, ["minecraft:gunpowder"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "apprenticecodex:arcane_propellant_charge", count = 64 } },
+    fluidResults = {  }
+  },
+  ["create:andesite_alloy"] = {
+    name = "Andesite Alloy",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["#c:nuggets/iron"] = 1, ["minecraft:andesite"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "create:andesite_alloy", count = 1 } },
+    fluidResults = {  }
+  },
+  ["create:andesite_alloy_2"] = {
+    name = "Andesite Alloy #2",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["#c:nuggets/zinc"] = 1, ["minecraft:andesite"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "create:andesite_alloy", count = 1 } },
+    fluidResults = {  }
+  },
+  ["create:brass_ingot"] = {
+    name = "Brass Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/copper"] = 1, ["#c:ingots/zinc"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "create:brass_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["create:chocolate"] = {
+    name = "Chocolate",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["minecraft:cocoa_beans"] = 1, ["minecraft:sugar"] = 1 },
+    fluidIngredients = { ["#c:milk"] = 250 },
+    results = {  },
+    fluidResults = { ["create:chocolate"] = 250 }
+  },
+  ["create:chocolate_2"] = {
+    name = "Chocolate #2",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["create:bar_of_chocolate"] = 1 },
+    fluidIngredients = {  },
+    results = {  },
+    fluidResults = { ["create:chocolate"] = 250 }
+  },
+  ["create:dough"] = {
+    name = "Dough",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["#c:flours/wheat"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = { { item = "create:dough", count = 1 } },
+    fluidResults = {  }
+  },
+  ["create:honey"] = {
+    name = "Honey",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["minecraft:honey_block"] = 1 },
+    fluidIngredients = {  },
+    results = {  },
+    fluidResults = { ["create:honey"] = 1000 }
+  },
+  ["create:pulp"] = {
+    name = "Pulp",
+    heatRequirement = "none",
+    totalCount = 4,
+    ingredients = { ["#create:pulpifiable"] = 4 },
+    fluidIngredients = { ["minecraft:water"] = 250 },
+    results = { { item = "create:pulp", count = 1 } },
+    fluidResults = {  }
+  },
+  ["create:tea"] = {
+    name = "Tea",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#minecraft:leaves"] = 1 },
+    fluidIngredients = { ["#c:milk"] = 250, ["minecraft:water"] = 250 },
+    results = {  },
+    fluidResults = { ["create:tea"] = 500 }
+  },
+  ["create_new_age:thorium"] = {
+    name = "Thorium",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["#c:stones"] = 1, ["create_new_age:thorium"] = 1, ["minecraft:clay"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = { { item = "create_new_age:thorium", count = 2 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:bronze_ingot"] = {
+    name = "Bronze Ingot",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["#c:ingots/brass"] = 2, ["create:cinder_flour"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:bronze_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:bronze_ingot_2"] = {
+    name = "Bronze Ingot #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["#c:ingots/copper"] = 1, ["#c:ingots/zinc"] = 1, ["create:cinder_flour"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:bronze_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:congealed_nitro"] = {
+    name = "Congealed Nitro",
+    heatRequirement = "none",
+    totalCount = 4,
+    ingredients = { ["#createbigcannons:gunpowder"] = 2, ["minecraft:blaze_powder"] = 1, ["minecraft:magma_cream"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:congealed_nitro", count = 2 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:congealed_nitro_2"] = {
+    name = "Congealed Nitro #2",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["#createbigcannons:gelatinizers"] = 1, ["#createbigcannons:guncotton"] = 1, ["#createbigcannons:nitro_acidifiers"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 150 },
+    results = { { item = "createbigcannons:congealed_nitro", count = 1 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:guncotton"] = {
+    name = "Guncotton",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["#createbigcannons:can_be_nitrated"] = 1, ["#createbigcannons:gunpowder"] = 1, ["#createbigcannons:nitro_acidifiers"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 200 },
+    results = { { item = "createbigcannons:guncotton", count = 1 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:nethersteel_ingot"] = {
+    name = "Nethersteel Ingot",
+    heatRequirement = "superheated",
+    totalCount = 9,
+    ingredients = { ["#c:ingots/cast_iron"] = 8, ["minecraft:netherite_scrap"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:nethersteel_ingot", count = 8 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:nethersteel_ingot_2"] = {
+    name = "Nethersteel Ingot #2",
+    heatRequirement = "superheated",
+    totalCount = 5,
+    ingredients = { ["#c:ingots/steel"] = 4, ["minecraft:netherite_scrap"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:nethersteel_ingot", count = 8 } },
+    fluidResults = {  }
+  },
+  ["createbigcannons:steel_ingot"] = {
+    name = "Steel Ingot",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["#c:ingots/iron"] = 2, ["#minecraft:coals"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createbigcannons:steel_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["createnuclear:steel_ingot"] = {
+    name = "Steel Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["#c:dusts/coal"] = 1, ["#c:ingots/iron"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "createnuclear:steel_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["createnuclear:uranium"] = {
+    name = "Uranium",
+    heatRequirement = "superheated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/uranium"] = 1 },
+    fluidIngredients = {  },
+    results = {  },
+    fluidResults = { ["createnuclear:uranium"] = 25 }
+  },
+  ["createpropulsion:oxidizer"] = {
+    name = "Oxidizer",
+    heatRequirement = "superheated",
+    totalCount = 2,
+    ingredients = { ["create:iron_sheet"] = 1, ["minecraft:nether_wart"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = {  },
+    fluidResults = { ["createpropulsion:oxidizer"] = 1000 }
+  },
+  ["createpropulsion:turpentine"] = {
+    name = "Turpentine",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["createpropulsion:pine_resin"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 250 },
+    results = {  },
+    fluidResults = { ["createpropulsion:turpentine"] = 250 }
+  },
+  ["enderio:conductive_alloy_ingot"] = {
+    name = "Conductive Alloy Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["minecraft:copper_ingot"] = 1, ["minecraft:iron_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "enderio:conductive_alloy_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["enderio:energetic_alloy_ingot"] = {
+    name = "Energetic Alloy Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["enderio:conductive_alloy_ingot"] = 1, ["ftbmaterials:electrum_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "enderio:energetic_alloy_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["enderio:pulsating_alloy_ingot"] = {
+    name = "Pulsating Alloy Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["minecraft:ender_pearl"] = 1, ["minecraft:iron_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "enderio:pulsating_alloy_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["enderio:redstone_alloy_ingot"] = {
+    name = "Redstone Alloy Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["minecraft:copper_ingot"] = 1, ["minecraft:redstone"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "enderio:redstone_alloy_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["farmersdelight:cabbage_leaf"] = {
+    name = "Cabbage Leaf",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["farmersdelight:cabbage"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "farmersdelight:cabbage_leaf", count = 2 } },
+    fluidResults = {  }
+  },
+  ["farmersdelight:pie_crust"] = {
+    name = "Pie Crust",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["create:wheat_flour"] = 3 },
+    fluidIngredients = { ["#c:milk"] = 250 },
+    results = { { item = "farmersdelight:pie_crust", count = 1 } },
+    fluidResults = {  }
+  },
+  ["farmersdelight:tomato_sauce"] = {
+    name = "Tomato Sauce",
+    heatRequirement = "none",
+    totalCount = 3,
+    ingredients = { ["#c:crops/tomato"] = 2, ["minecraft:bowl"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "farmersdelight:tomato_sauce", count = 1 } },
+    fluidResults = {  }
+  },
+  ["ftb:enchanted_sugar"] = {
+    name = "Enchanted Sugar",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["ftb:compressed_sugar"] = 1 },
+    fluidIngredients = { ["#c:experience"] = 500 },
+    results = { { item = "ftb:enchanted_sugar", count = 1 } },
+    fluidResults = {  }
+  },
+  ["ftb:ice_cubes"] = {
+    name = "Ice Cubes",
+    heatRequirement = "superheated",
+    totalCount = 1,
+    ingredients = { ["ftb:empowered_ice"] = 1 },
+    fluidIngredients = { ["modern_industrialization:cryofluid"] = 1000, ["modern_industrialization:helium_3"] = 1000 },
+    results = {  },
+    fluidResults = { ["ftb:ice_cubes"] = 1 }
+  },
+  ["ftb:industrial_coolant"] = {
+    name = "Industrial Coolant",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/lapis"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = {  },
+    fluidResults = { ["ftb:industrial_coolant"] = 1000 }
+  },
+  ["ftb:liquid_echo"] = {
+    name = "Liquid Echo",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["minecraft:echo_shard"] = 1 },
+    fluidIngredients = { ["enderio:fluid_liquid_sunshine_still"] = 1000 },
+    results = {  },
+    fluidResults = { ["ftb:liquid_echo"] = 1000 }
+  },
+  ["ftbmaterials:brass_ingot"] = {
+    name = "Brass Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/copper"] = 1, ["#c:ingots/zinc"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:brass_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:bronze_dust"] = {
+    name = "Bronze Dust",
+    heatRequirement = "heated",
+    totalCount = 4,
+    ingredients = { ["#c:dusts/copper"] = 3, ["#c:dusts/tin"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:bronze_dust", count = 4 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:bronze_ingot"] = {
+    name = "Bronze Ingot",
+    heatRequirement = "heated",
+    totalCount = 4,
+    ingredients = { ["#c:ingots/copper"] = 3, ["#c:ingots/tin"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:bronze_ingot", count = 4 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:electrum_dust"] = {
+    name = "Electrum Dust",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:dusts/gold"] = 1, ["#c:dusts/silver"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:electrum_dust", count = 2 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:electrum_ingot"] = {
+    name = "Electrum Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/gold"] = 1, ["#c:ingots/silver"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:electrum_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:invar_dust"] = {
+    name = "Invar Dust",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["#c:dusts/iron"] = 2, ["#c:dusts/nickel"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:invar_dust", count = 3 } },
+    fluidResults = {  }
+  },
+  ["ftbmaterials:invar_ingot"] = {
+    name = "Invar Ingot",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["#c:ingots/iron"] = 2, ["#c:ingots/nickel"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "ftbmaterials:invar_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["justdirethings:polymorphic_fluid_source"] = {
+    name = "Polymorphic Fluid Source",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:polymorphic_catalyst"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:polymorphic_fluid_source"] = 1000 }
+  },
+  ["justdirethings:time_fluid_source"] = {
+    name = "Time Fluid Source",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["justdirethings:time_crystal"] = 1 },
+    fluidIngredients = { ["justdirethings:polymorphic_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:time_fluid_source"] = 1000 }
+  },
+  ["justdirethings:time_fluid_source_2"] = {
+    name = "Time Fluid Source #2",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["justdirethings:polymorphic_catalyst"] = 1, ["justdirethings:time_crystal"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:time_fluid_source"] = 1000 }
+  },
+  ["justdirethings:time_fluid_source_3"] = {
+    name = "Time Fluid Source #3",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:time_crystal"] = 1 },
+    fluidIngredients = { ["justdirethings:polymorphic_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:time_fluid_source"] = 1000 }
+  },
+  ["justdirethings:unrefined_t2_fluid_source"] = {
+    name = "Unrefined T2 Fluid Source",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:coal_t2"] = 1 },
+    fluidIngredients = { ["justdirethings:polymorphic_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:unrefined_t2_fluid_source"] = 1000 }
+  },
+  ["justdirethings:unrefined_t3_fluid_source"] = {
+    name = "Unrefined T3 Fluid Source",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:coal_t3"] = 1 },
+    fluidIngredients = { ["justdirethings:refined_t2_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:unrefined_t3_fluid_source"] = 1000 }
+  },
+  ["justdirethings:unrefined_t4_fluid_source"] = {
+    name = "Unrefined T4 Fluid Source",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:coal_t4"] = 1 },
+    fluidIngredients = { ["justdirethings:refined_t3_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:unrefined_t4_fluid_source"] = 1000 }
+  },
+  ["justdirethings:unstable_portal_fluid_source"] = {
+    name = "Unstable Portal Fluid Source",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["justdirethings:portal_fluid_catalyst"] = 1 },
+    fluidIngredients = { ["justdirethings:polymorphic_fluid_source"] = 1000 },
+    results = {  },
+    fluidResults = { ["justdirethings:unstable_portal_fluid_source"] = 1000 }
+  },
+  ["minecraft:copper_ingot"] = {
+    name = "Copper Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["oritech:copper_gem"] = 2 },
+    fluidIngredients = {  },
+    results = { { item = "minecraft:copper_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["minecraft:gold_ingot"] = {
+    name = "Gold Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["oritech:gold_gem"] = 2 },
+    fluidIngredients = {  },
+    results = { { item = "minecraft:gold_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["minecraft:iron_ingot"] = {
+    name = "Iron Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["oritech:iron_gem"] = 2 },
+    fluidIngredients = {  },
+    results = { { item = "minecraft:iron_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["minecraft:lava"] = {
+    name = "Lava",
+    heatRequirement = "superheated",
+    totalCount = 1,
+    ingredients = { ["#c:cobblestones"] = 1 },
+    fluidIngredients = {  },
+    results = {  },
+    fluidResults = { ["minecraft:lava"] = 50 }
+  },
+  ["minecraft:mud"] = {
+    name = "Mud",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["#minecraft:convertable_to_mud"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 250 },
+    results = { { item = "minecraft:mud", count = 1 } },
+    fluidResults = {  }
+  },
+  ["minecraft:obsidian"] = {
+    name = "Obsidian",
+    heatRequirement = "none",
+    totalCount = 0,
+    ingredients = {  },
+    fluidIngredients = { ["#c:lava"] = 1000, ["#c:water"] = 1000 },
+    results = { { item = "minecraft:obsidian", count = 1 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:aluminum_cable"] = {
+    name = "Aluminum Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:aluminum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:aluminum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:aluminum_cable_2"] = {
+    name = "Aluminum Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:aluminum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:aluminum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:annealed_copper_cable"] = {
+    name = "Annealed Copper Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:annealed_copper_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:annealed_copper_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:annealed_copper_cable_2"] = {
+    name = "Annealed Copper Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:annealed_copper_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:annealed_copper_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:battery_alloy_dust"] = {
+    name = "Battery Alloy Dust",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["ftbmaterials:antimony_dust"] = 1, ["ftbmaterials:lead_dust"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "modern_industrialization:battery_alloy_dust", count = 2 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:battery_alloy_ingot"] = {
+    name = "Battery Alloy Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["ftbmaterials:antimony_ingot"] = 1, ["ftbmaterials:lead_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "modern_industrialization:battery_alloy_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:carbon_dust"] = {
+    name = "Carbon Dust",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/coal"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 250 },
+    results = { { item = "modern_industrialization:carbon_dust", count = 1 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:copper_cable"] = {
+    name = "Copper Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:copper_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:copper_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:copper_cable_2"] = {
+    name = "Copper Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:copper_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:copper_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:cryofluid"] = {
+    name = "Cryofluid",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["irons_spellbooks:ice_upgrade_orb"] = 1, ["powah:dry_ice"] = 1 },
+    fluidIngredients = { ["ftb:industrial_coolant"] = 500, ["modern_industrialization:helium"] = 500 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:cryofluid"] = 1000 }
+  },
+  ["modern_industrialization:cupronickel_cable"] = {
+    name = "Cupronickel Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:cupronickel_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:cupronickel_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:cupronickel_cable_2"] = {
+    name = "Cupronickel Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:cupronickel_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:cupronickel_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:cupronickel_dust"] = {
+    name = "Cupronickel Dust",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["#c:dusts/copper"] = 1, ["ftbmaterials:nickel_dust"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "modern_industrialization:cupronickel_dust", count = 2 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:cupronickel_ingot"] = {
+    name = "Cupronickel Ingot",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["ftbmaterials:nickel_ingot"] = 1, ["minecraft:copper_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "modern_industrialization:cupronickel_ingot", count = 2 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:electrum_cable"] = {
+    name = "Electrum Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:electrum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:electrum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:electrum_cable_2"] = {
+    name = "Electrum Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:electrum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:electrum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:helium"] = {
+    name = "Helium",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["ftb:isotopic_gold"] = 1 },
+    fluidIngredients = { ["justdirethings:polymorphic_fluid_source"] = 100, ["modern_industrialization:crude_oil"] = 1000 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:helium"] = 50 }
+  },
+  ["modern_industrialization:kanthal_cable"] = {
+    name = "Kanthal Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:kanthal_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:kanthal_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:kanthal_cable_2"] = {
+    name = "Kanthal Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["modern_industrialization:kanthal_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:kanthal_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:naphtha"] = {
+    name = "Naphtha",
+    heatRequirement = "none",
+    totalCount = 0,
+    ingredients = {  },
+    fluidIngredients = { ["mekanism:steam"] = 500, ["modern_industrialization:sulfuric_naphtha"] = 500 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:naphtha"] = 1000 }
+  },
+  ["modern_industrialization:platinum_cable"] = {
+    name = "Platinum Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:platinum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:platinum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:platinum_cable_2"] = {
+    name = "Platinum Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:platinum_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:platinum_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:raw_synthetic_oil"] = {
+    name = "Raw Synthetic Oil",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/coal_coke"] = 1 },
+    fluidIngredients = { [":water"] = 200 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:raw_synthetic_oil"] = 100 }
+  },
+  ["modern_industrialization:rubber_sheet"] = {
+    name = "Rubber Sheet",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["minecraft:paper"] = 1 },
+    fluidIngredients = { ["modern_industrialization:synthetic_oil"] = 100 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:rubber_sheet"] = 1 }
+  },
+  ["modern_industrialization:rubber_sheet_2"] = {
+    name = "Rubber Sheet #2",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["minecraft:paper"] = 1 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 100 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:rubber_sheet"] = 8 }
+  },
+  ["modern_industrialization:silver_cable"] = {
+    name = "Silver Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:silver_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:silver_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:silver_cable_2"] = {
+    name = "Silver Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:silver_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:silver_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:synthetic_oil"] = {
+    name = "Synthetic Oil",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/coal_coke"] = 1 },
+    fluidIngredients = { ["minecraft:water"] = 200 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:synthetic_oil"] = 100 }
+  },
+  ["modern_industrialization:synthetic_oil_2"] = {
+    name = "Synthetic Oil #2",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/coal_coke"] = 1 },
+    fluidIngredients = { ["modern_industrialization:raw_synthetic_oil"] = 100 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:synthetic_oil"] = 900 }
+  },
+  ["modern_industrialization:synthetic_oil_3"] = {
+    name = "Synthetic Oil #3",
+    heatRequirement = "heated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/coal_coke"] = 1 },
+    fluidIngredients = { ["modern_industrialization:raw_synthetic_oil"] = 100 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:synthetic_oil"] = 1800 }
+  },
+  ["modern_industrialization:synthetic_rubber"] = {
+    name = "Synthetic Rubber",
+    heatRequirement = "superheated",
+    totalCount = 1,
+    ingredients = { ["#c:dusts/sulfur"] = 1 },
+    fluidIngredients = { ["modern_industrialization:synthetic_oil"] = 1000 },
+    results = {  },
+    fluidResults = { ["modern_industrialization:synthetic_rubber"] = 500 }
+  },
+  ["modern_industrialization:tin_cable"] = {
+    name = "Tin Cable",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:tin_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:styrene_butadiene_rubber"] = 6 },
+    results = { { item = "modern_industrialization:tin_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["modern_industrialization:tin_cable_2"] = {
+    name = "Tin Cable #2",
+    heatRequirement = "heated",
+    totalCount = 3,
+    ingredients = { ["ftbmaterials:tin_wire"] = 3 },
+    fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 30 },
+    results = { { item = "modern_industrialization:tin_cable", count = 3 } },
+    fluidResults = {  }
+  },
+  ["oritech:adamant_ingot"] = {
+    name = "Adamant Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:gems/diamond"] = 1, ["#c:ingots/nickel"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:adamant_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:biosteel_ingot"] = {
+    name = "Biosteel Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/iron"] = 1, ["oritech:raw_biopolymer"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:biosteel_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:duratium_ingot"] = {
+    name = "Duratium Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/netherite"] = 1, ["oritech:adamant_ingot"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:duratium_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:electrum_ingot"] = {
+    name = "Electrum Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:dusts/redstone"] = 1, ["#c:ingots/gold"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:electrum_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:energite_ingot"] = {
+    name = "Energite Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/nickel"] = 1, ["oritech:fluxite"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:energite_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:nickel_ingot"] = {
+    name = "Nickel Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["oritech:nickel_gem"] = 2 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:nickel_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["oritech:platinum_ingot"] = {
+    name = "Platinum Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["oritech:platinum_gem"] = 2 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:platinum_ingot", count = 3 } },
+    fluidResults = {  }
+  },
+  ["oritech:steel_ingot"] = {
+    name = "Steel Ingot",
+    heatRequirement = "heated",
+    totalCount = 2,
+    ingredients = { ["#c:dusts/coal"] = 1, ["#c:ingots/iron"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "oritech:steel_ingot", count = 1 } },
+    fluidResults = {  }
+  },
+  ["oritech:still_fuel"] = {
+    name = "Still Fuel",
+    heatRequirement = "none",
+    totalCount = 1,
+    ingredients = { ["oritech:fluxite"] = 1 },
+    fluidIngredients = { ["oritech:still_oil"] = 1000 },
+    results = {  },
+    fluidResults = { ["oritech:still_fuel"] = 1000 }
+  },
+  ["refinedstorage:quartz_enriched_copper"] = {
+    name = "Quartz Enriched Copper",
+    heatRequirement = "none",
+    totalCount = 4,
+    ingredients = { ["#c:gems/quartz"] = 1, ["#c:ingots/copper"] = 3 },
+    fluidIngredients = {  },
+    results = { { item = "refinedstorage:quartz_enriched_copper", count = 4 } },
+    fluidResults = {  }
+  },
+  ["refinedstorage:quartz_enriched_iron"] = {
+    name = "Quartz Enriched Iron",
+    heatRequirement = "none",
+    totalCount = 4,
+    ingredients = { ["#c:gems/quartz"] = 1, ["#c:ingots/iron"] = 3 },
+    fluidIngredients = {  },
+    results = { { item = "refinedstorage:quartz_enriched_iron", count = 4 } },
+    fluidResults = {  }
+  },
+  ["supplementaries:lumisene"] = {
+    name = "Lumisene",
+    heatRequirement = "none",
+    totalCount = 2,
+    ingredients = { ["minecraft:glow_berries"] = 2 },
+    fluidIngredients = {  },
+    results = {  },
+    fluidResults = { ["supplementaries:lumisene"] = 250 }
+  },
+  ["tempad:time_steel"] = {
+    name = "Time Steel",
+    heatRequirement = "superheated",
+    totalCount = 2,
+    ingredients = { ["#c:ingots/iron"] = 1, ["minecraft:netherite_scrap"] = 1 },
+    fluidIngredients = {  },
+    results = { { item = "tempad:time_steel", count = 2 } },
+    fluidResults = {  }
+  }
+}

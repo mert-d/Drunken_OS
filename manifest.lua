@@ -190,15 +190,7 @@ return {
             include_shared = false
         },
 
-        ils_beacon = {
-            name = "Runway ILS & RTB Beacon Tower",
-            type = "server",
-            main = "clients/ILS_Beacon_Tower.lua",
-            files = {
-                "clients/ILS_Beacon_Tower.lua"
-            },
-            include_shared = false
-        },
+        ils_beacon = { name = "Runway ILS & RTB Beacon Tower", type = "server", main = "clients/ILS_Beacon_Tower.lua", files = { "clients/ILS_Beacon_Tower.lua" }, include_shared = false },
 
         bank_server = {
             name = "Drunken OS Bank Server",
@@ -402,7 +394,7 @@ return {
         },
 
         storage_bridge = { name = "Standalone ME & RS Storage Bridge", type = "client", main = "apps/storage_bridge.lua", files = { "apps/storage_bridge.lua" }, include_shared = false },
-        drunken_crafter = { name = "Drunken Crafter", type = "client", main = "clients/Drunken_Crafter.lua", files = { "clients/Drunken_Crafter.lua" }, remote_files = { "lib/crafter_core.lua", "lib/sequenced_core.lua", "data/crafter_recipes_default.db", "data/sequenced_recipes_default.db" }, include_shared = false }
+        drunken_crafter = { name = "Drunken Crafter", type = "client", main = "clients/Drunken_Crafter.lua", files = { "clients/Drunken_Crafter.lua" }, remote_files = { "lib/crafter_core.lua", "lib/sequenced_core.lua", "lib/basin_core.lua", "data/crafter_recipes_default.db", "data/sequenced_recipes_default.db", "data/basin_recipes_default.db" }, include_shared = false }
     },
 
     all_apps = {

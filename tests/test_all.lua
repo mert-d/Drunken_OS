@@ -36,6 +36,7 @@ local tests = {
     { name = "ME & RS Hybrid Storage Bridge", file = "tests/test_storage_bridge.lua" },
     { name = "Drunken Crafter AE2+Create Node", file = "tests/test_drunken_crafter.lua" },
     { name = "Drunken Crafter v2 Sequenced",  file = "tests/test_drunken_sequenced.lua" },
+    { name = "Drunken Crafter 3-Heat Basin",  file = "tests/test_drunken_basin.lua" },
 }
 
 print("========================================================")

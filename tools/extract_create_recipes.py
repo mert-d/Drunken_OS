@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Extract Create Mechanical Crafting ("create:mechanical_crafting") and
-Create Sequenced Assembly ("create:sequenced_assembly") recipes
+Extract Create Mechanical Crafting ("create:mechanical_crafting"),
+Create Sequenced Assembly ("create:sequenced_assembly"), and
+Create Basin Mixing ("create:mixing") recipes
 from a Minecraft modpack directory (mods/*.jar, datapacks/, kubejs/data/, saves/*/datapacks/)
 into CC: Tweaked textutils.unserialize-compatible Lua table databases.
 Uses Python 3 standard library only.
@@ -15,6 +16,7 @@ import zipfile
 from pathlib import Path
 
 RECIPE_PATH_RE = re.compile(r"^data/([^/]+)/recipes?/(.+)\.json$")
+MOD_ID_RE = re.compile(r'modId\s*=\s*"([^"]+)"')
 
 
 def normalize_ingredient(spec):
@@ -28,6 +30,8 @@ def normalize_ingredient(spec):
             return spec["item"]
         if "ingredient" in spec:
             return normalize_ingredient(spec["ingredient"])
+        if "ingredients" in spec:
+            return normalize_ingredient(spec["ingredients"])
     if isinstance(spec, list) and spec:
         for entry in spec:
             if isinstance(entry, dict) and "tag" in entry and isinstance(entry["tag"], str):
@@ -241,7 +245,139 @@ def parse_sequenced_recipe(data):
     }, None
 
 
-def process_raw_json(recipe_id, raw_bytes, max_width, max_height, mech_raw, seq_raw, stats):
+def check_mod_conditions(conds, installed_mods):
+    """Evaluate basic neoforge:conditions when installed_mods set is populated."""
+    if not installed_mods or not isinstance(conds, list):
+        return True
+    for cond in conds:
+        if not isinstance(cond, dict):
+            continue
+        ctype = cond.get("type")
+        if ctype in ("neoforge:mod_loaded", "forge:mod_loaded"):
+            modid = cond.get("modid")
+            if isinstance(modid, str) and modid not in installed_mods:
+                return False
+        elif ctype in ("neoforge:not", "forge:not"):
+            inner = cond.get("value")
+            if isinstance(inner, dict) and check_mod_conditions([inner], installed_mods):
+                return False
+        elif ctype in ("neoforge:and", "forge:and"):
+            vals = cond.get("values")
+            if isinstance(vals, list) and not check_mod_conditions(vals, installed_mods):
+                return False
+        elif ctype in ("neoforge:or", "forge:or"):
+            vals = cond.get("values")
+            if isinstance(vals, list) and vals:
+                if not any(check_mod_conditions([v], installed_mods) for v in vals if isinstance(v, dict)):
+                    return False
+    return True
+
+
+def is_fluid_ingredient_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    if "amount" in entry or "fluid" in entry or "fluidTag" in entry or "fluids" in entry:
+        return True
+    return entry.get("type") in ("fluid_stack", "neoforge:single", "neoforge:compound_fluid")
+
+
+def parse_basin_recipe(data, installed_mods=None):
+    if not check_mod_conditions(data.get("neoforge:conditions") or data.get("conditions"), installed_mods):
+        return None, "unmet_mod_condition"
+
+    heat_req = str(data.get("heat_requirement") or data.get("heatRequirement") or "none").lower()
+    if heat_req not in ("none", "heated", "superheated"):
+        return None, f"unsupported_heat:{heat_req}"
+
+    raw_ings = data.get("ingredients")
+    raw_fluid_ings = data.get("fluid_ingredients") or data.get("fluidIngredients") or []
+    if not isinstance(raw_ings, list):
+        raw_ings = []
+    if not raw_ings and not raw_fluid_ings:
+        return None, "empty_ingredients"
+
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list) or not raw_results:
+        return None, "missing_results"
+
+    # Skip NBT/data-component-distinguished recipes (e.g. railways:paint RGB color blends, potions)
+    for obj in list(raw_ings) + list(raw_fluid_ings) + list(raw_results):
+        if isinstance(obj, dict) and "components" in obj:
+            return None, "component_nbt_specific"
+
+    ingredients = {}
+    fluid_ingredients = {}
+    total_count = 0
+
+    for entry in raw_ings:
+        if is_fluid_ingredient_entry(entry):
+            fluid_id = normalize_fluid(entry)
+            if not fluid_id:
+                return None, "unresolved_fluid_ingredient"
+            amt = max(1, int(entry.get("amount") or 1000))
+            fluid_ingredients[fluid_id] = fluid_ingredients.get(fluid_id, 0) + amt
+        else:
+            matcher = normalize_ingredient(entry)
+            if not matcher:
+                return None, "unresolved_solid_ingredient"
+            cnt = max(1, int(entry.get("count") or 1)) if isinstance(entry, dict) else 1
+            ingredients[matcher] = ingredients.get(matcher, 0) + cnt
+            total_count += cnt
+
+    for f_entry in raw_fluid_ings:
+        fluid_id = normalize_fluid(f_entry)
+        if not fluid_id:
+            return None, "unresolved_fluid_ingredient"
+        amt = max(1, int(f_entry.get("amount") or 1000)) if isinstance(f_entry, dict) else 1000
+        fluid_ingredients[fluid_id] = fluid_ingredients.get(fluid_id, 0) + amt
+
+    if total_count == 0 and not fluid_ingredients:
+        return None, "empty_ingredients"
+
+    solid_results = []
+    solid_result_index = {}
+    fluid_results = {}
+
+    for idx, res_obj in enumerate(raw_results):
+        if isinstance(res_obj, dict) and "chance" in res_obj and idx > 0:
+            if float(res_obj.get("chance") or 0.0) < 1.0:
+                continue
+        if isinstance(res_obj, dict) and ("amount" in res_obj or "fluid" in res_obj):
+            f_id = res_obj.get("id") or res_obj.get("fluid")
+            if not f_id:
+                return None, "missing_fluid_result_id"
+            f_amt = max(1, int(res_obj.get("amount") or 1000))
+            fluid_results[f_id] = fluid_results.get(f_id, 0) + f_amt
+        else:
+            item_id, item_cnt = extract_result(res_obj)
+            if not item_id:
+                return None, "missing_solid_result_id"
+            if item_id in solid_result_index:
+                solid_results[solid_result_index[item_id]]["count"] += item_cnt
+            else:
+                solid_result_index[item_id] = len(solid_results)
+                solid_results.append({"item": item_id, "count": item_cnt})
+
+    if not solid_results and not fluid_results:
+        return None, "empty_results"
+
+    primary_id = solid_results[0]["item"] if solid_results else sorted(fluid_results.keys())[0]
+
+    return {
+        "name": humanize_item_id(primary_id),
+        "result": primary_id,
+        "heatRequirement": heat_req,
+        "totalCount": total_count,
+        "ingredients": ingredients,
+        "fluidIngredients": fluid_ingredients,
+        "results": solid_results,
+        "fluidResults": fluid_results,
+    }, None
+
+
+def process_raw_json(
+    recipe_id, raw_bytes, max_width, max_height, mech_raw, seq_raw, basin_raw, stats, installed_mods=None
+):
     data = json.loads(raw_bytes.decode("utf-8-sig", errors="ignore"))
     if not isinstance(data, dict):
         return
@@ -262,9 +398,19 @@ def process_raw_json(recipe_id, raw_bytes, max_width, max_height, mech_raw, seq_
             stats["skipped_unsupported_seq"].append((recipe_id, reason))
         else:
             stats["skipped_invalid_seq"].append((recipe_id, reason))
+    elif rtype == "create:mixing":
+        parsed, reason = parse_basin_recipe(data, installed_mods)
+        if parsed:
+            basin_raw[recipe_id] = parsed
+        elif reason in ("component_nbt_specific", "unmet_mod_condition"):
+            stats["skipped_filtered_basin"].append((recipe_id, reason))
+        else:
+            stats["skipped_invalid_basin"].append((recipe_id, reason))
 
 
-def scan_zip_archive(archive_path, stats, mech_raw, seq_raw, max_width, max_height):
+def scan_zip_archive(
+    archive_path, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods=None
+):
     try:
         with zipfile.ZipFile(archive_path, "r") as zf:
             for member in sorted(zf.namelist()):
@@ -275,7 +421,15 @@ def scan_zip_archive(archive_path, stats, mech_raw, seq_raw, max_width, max_heig
                 recipe_id = f"{namespace}:{rel_path}"
                 try:
                     process_raw_json(
-                        recipe_id, zf.read(member), max_width, max_height, mech_raw, seq_raw, stats
+                        recipe_id,
+                        zf.read(member),
+                        max_width,
+                        max_height,
+                        mech_raw,
+                        seq_raw,
+                        basin_raw,
+                        stats,
+                        installed_mods,
                     )
                 except Exception as exc:
                     stats["skipped_invalid"].append((recipe_id, str(exc)))
@@ -283,7 +437,9 @@ def scan_zip_archive(archive_path, stats, mech_raw, seq_raw, max_width, max_heig
         stats["warnings"].append(f"Failed reading archive {archive_path}: {exc}")
 
 
-def scan_open_datapack_dir(data_dir: Path, stats, mech_raw, seq_raw, max_width, max_height):
+def scan_open_datapack_dir(
+    data_dir: Path, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods=None
+):
     if not data_dir.is_dir():
         return
     for json_path in sorted(data_dir.rglob("*.json")):
@@ -299,23 +455,35 @@ def scan_open_datapack_dir(data_dir: Path, stats, mech_raw, seq_raw, max_width, 
         recipe_id = f"{namespace}:{rel_recipe}"
         try:
             process_raw_json(
-                recipe_id, json_path.read_bytes(), max_width, max_height, mech_raw, seq_raw, stats
+                recipe_id,
+                json_path.read_bytes(),
+                max_width,
+                max_height,
+                mech_raw,
+                seq_raw,
+                basin_raw,
+                stats,
+                installed_mods,
             )
         except Exception as exc:
             stats["skipped_invalid"].append((recipe_id, str(exc)))
 
 
-def scan_datapacks_container(container_dir: Path, stats, mech_raw, seq_raw, max_width, max_height):
+def scan_datapacks_container(
+    container_dir: Path, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods=None
+):
     if not container_dir.is_dir():
         return
     for entry in sorted(container_dir.iterdir()):
         if entry.is_file() and entry.suffix.lower() == ".zip":
             stats["archives_scanned"] += 1
-            scan_zip_archive(entry, stats, mech_raw, seq_raw, max_width, max_height)
+            scan_zip_archive(entry, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods)
         elif entry.is_dir():
             data_sub = entry / "data"
             if data_sub.is_dir():
-                scan_open_datapack_dir(data_sub, stats, mech_raw, seq_raw, max_width, max_height)
+                scan_open_datapack_dir(
+                    data_sub, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods
+                )
 
 
 def build_final_db(raw_recipes):
@@ -385,6 +553,66 @@ def format_lua_db(db):
     return "\n".join(lines) + "\n"
 
 
+def format_lua_basin_db(db):
+    lines = ["{"]
+    keys = sorted(db.keys())
+    for idx, key in enumerate(keys):
+        rec = db[key]
+        lines.append(f"  [{lua_quote(key)}] = {{")
+        lines.append(f"    name = {lua_quote(rec['name'])},")
+        lines.append(f"    heatRequirement = {lua_quote(rec['heatRequirement'])},")
+        lines.append(f"    totalCount = {int(rec['totalCount'])},")
+
+        ing_parts = [
+            f"[{lua_quote(mat)}] = {int(rec['ingredients'][mat])}"
+            for mat in sorted(rec["ingredients"].keys())
+        ]
+        lines.append("    ingredients = { " + ", ".join(ing_parts) + " },")
+
+        fing_parts = [
+            f"[{lua_quote(fl)}] = {int(rec['fluidIngredients'][fl])}"
+            for fl in sorted(rec["fluidIngredients"].keys())
+        ]
+        lines.append("    fluidIngredients = { " + ", ".join(fing_parts) + " },")
+
+        res_parts = [
+            f"{{ item = {lua_quote(r['item'])}, count = {int(r['count'])} }}"
+            for r in rec["results"]
+        ]
+        lines.append("    results = { " + ", ".join(res_parts) + " },")
+
+        fres_parts = [
+            f"[{lua_quote(fl)}] = {int(rec['fluidResults'][fl])}"
+            for fl in sorted(rec["fluidResults"].keys())
+        ]
+        lines.append("    fluidResults = { " + ", ".join(fres_parts) + " }")
+
+        comma = "," if idx < len(keys) - 1 else ""
+        lines.append(f"  }}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def discover_installed_mod_ids(mods_dir: Path):
+    if not mods_dir.is_dir():
+        return None
+    jars = sorted(mods_dir.glob("*.jar"))
+    if not jars:
+        return None
+    mod_ids = {"minecraft", "neoforge", "forge", "c"}
+    for jar in jars:
+        try:
+            with zipfile.ZipFile(jar, "r") as zf:
+                for toml_name in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
+                    if toml_name in zf.namelist():
+                        txt = zf.read(toml_name).decode("utf-8", errors="ignore")
+                        for m in MOD_ID_RE.finditer(txt):
+                            mod_ids.add(m.group(1))
+        except Exception:
+            pass
+    return mod_ids
+
+
 def extract_all_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
     stats = {
         "jars_scanned": 0,
@@ -393,44 +621,54 @@ def extract_all_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
         "skipped_invalid": [],
         "skipped_unsupported_seq": [],
         "skipped_invalid_seq": [],
+        "skipped_filtered_basin": [],
+        "skipped_invalid_basin": [],
         "warnings": [],
     }
     mech_raw = {}
     seq_raw = {}
+    basin_raw = {}
 
     mods_dir = modpack_dir / "mods"
+    installed_mods = discover_installed_mod_ids(mods_dir)
     if mods_dir.is_dir():
         for jar in sorted(mods_dir.glob("*.jar")):
             stats["jars_scanned"] += 1
-            scan_zip_archive(jar, stats, mech_raw, seq_raw, max_width, max_height)
+            scan_zip_archive(jar, stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods)
 
     # Datapacks & KubeJS override mod JAR recipes in order
-    scan_datapacks_container(modpack_dir / "datapacks", stats, mech_raw, seq_raw, max_width, max_height)
-    scan_open_datapack_dir(modpack_dir / "kubejs" / "data", stats, mech_raw, seq_raw, max_width, max_height)
+    scan_datapacks_container(
+        modpack_dir / "datapacks", stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods
+    )
+    scan_open_datapack_dir(
+        modpack_dir / "kubejs" / "data", stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods
+    )
 
     saves_dir = modpack_dir / "saves"
     if saves_dir.is_dir():
         for world_dir in sorted(saves_dir.iterdir()):
             if world_dir.is_dir():
-                scan_datapacks_container(world_dir / "datapacks", stats, mech_raw, seq_raw, max_width, max_height)
+                scan_datapacks_container(
+                    world_dir / "datapacks", stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods
+                )
 
-    return build_final_db(mech_raw), build_final_db(seq_raw), stats
+    return build_final_db(mech_raw), build_final_db(seq_raw), build_final_db(basin_raw), stats
 
 
 def extract_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
     """Backward-compatible helper returning (mechanical_db, stats)."""
-    mech_db, _, stats = extract_all_modpack_recipes(modpack_dir, max_width, max_height)
+    mech_db, _, _, stats = extract_all_modpack_recipes(modpack_dir, max_width, max_height)
     return mech_db, stats
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract Create Mechanical Crafting and Sequenced Assembly recipes into Drunken Crafter Lua DBs."
+        description="Extract Create Mechanical Crafting, Sequenced Assembly, and Basin Mixing recipes into Drunken Crafter Lua DBs."
     )
     parser.add_argument("--modpack-dir", required=True, help="Path to Minecraft modpack instance directory")
     parser.add_argument(
         "--type",
-        choices=("all", "mechanical", "sequenced"),
+        choices=("all", "mechanical", "sequenced", "basin"),
         default="all",
         help="Recipe category to extract (default: all)",
     )
@@ -439,6 +677,11 @@ def main():
         "--sequenced-output",
         default="data/sequenced_recipes_default.db",
         help="Sequenced Assembly Lua DB output path",
+    )
+    parser.add_argument(
+        "--basin-output",
+        default="data/basin_recipes_default.db",
+        help="Basin Mixing Lua DB output path",
     )
     parser.add_argument("--max-width", type=int, default=5, help="Max Crafter grid width (default: 5)")
     parser.add_argument("--max-height", type=int, default=5, help="Max Crafter grid height (default: 5)")
@@ -449,7 +692,7 @@ def main():
         print(f"ERROR: Modpack directory not found: {modpack_dir}", file=sys.stderr)
         return 1
 
-    mech_db, seq_db, stats = extract_all_modpack_recipes(modpack_dir, args.max_width, args.max_height)
+    mech_db, seq_db, basin_db, stats = extract_all_modpack_recipes(modpack_dir, args.max_width, args.max_height)
 
     print("=== Create Recipe Extraction Summary ===")
     print(f"Modpack dir           : {modpack_dir}")
@@ -476,6 +719,16 @@ def main():
         print(f"Sequenced unsupported : {len(stats['skipped_unsupported_seq'])}")
         for rid, reason in stats["skipped_unsupported_seq"][:5]:
             print(f"  [SKIP UNSUPPORTED] {rid} ({reason})")
+
+    if args.type in ("all", "basin"):
+        basin_output = args.output if (args.type == "basin" and args.output != "data/crafter_recipes_default.db") else args.basin_output
+        basin_path = Path(basin_output)
+        basin_path.parent.mkdir(parents=True, exist_ok=True)
+        basin_text = format_lua_basin_db(basin_db)
+        basin_path.write_text(basin_text, encoding="utf-8")
+        print(f"Basin Mixing exported : {len(basin_db)} -> {basin_path} ({len(basin_text.encode('utf-8'))} bytes)")
+        print(f"Basin filtered (NBT)  : {len(stats['skipped_filtered_basin'])}")
+        print(f"Basin invalid         : {len(stats['skipped_invalid_basin'])}")
 
     for w in stats["warnings"]:
         print(f"  [WARN] {w}")
