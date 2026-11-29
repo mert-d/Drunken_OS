@@ -1356,10 +1356,12 @@ function KitchenCore:pollActiveStations()
                 self.lastError = "Smoke Depot zaman asimi (Fan + Campfire aktif mi?)"
             end
         else
+            local okSz, bSize = callPeriph(st.smokerBottom, "size")
             local _, bSlots = self:getInventoryCounts(st.smokerBottom)
-            local outS = bSlots[3] or bSlots[1]
-            local outSlotIdx = bSlots[3] and 3 or 1
-            if outS and outS.count > 0 then
+            local outSlotIdx = (okSz and tonumber(bSize) and tonumber(bSize) < 3) and 1 or 3
+            local outS = bSlots[outSlotIdx]
+            local rawMatcher = next(smJob.recipe.ingredients)
+            if outS and outS.count > 0 and (not rawMatcher or not self:itemMatchesMatcher(outS.name, rawMatcher)) then
                 if self:routeFinishedOutput(smJob, st.smokerBottom, outSlotIdx, outS.name, outS.count) then
                     self.stationJobs.smoking = nil
                     self.lastError = nil
