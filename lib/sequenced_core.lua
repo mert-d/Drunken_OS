@@ -1074,6 +1074,22 @@ end
 function SequencedCore:resolveFillingTarget(stepObj)
     if type(stepObj) ~= "table" then return nil, "Gecersiz adim" end
     local st = self.cfg.stations or {}
+    local dynOk = (type(st.dynamicSpout) == "string" and st.dynamicSpout ~= "" and isPeriphPresent(st.dynamicSpout)
+        and type(st.dynamicSpoutDepot) == "string" and st.dynamicSpoutDepot ~= "" and isPeriphPresent(st.dynamicSpoutDepot))
+
+    -- 0. If AE2 pushed this fluid into inputTankName and Dynamic Spout is online, consume from tank first so tank never clogs!
+    if dynOk then
+        local tankSrc = self:getFluidTankSource()
+        if tankSrc then
+            local reqAmt = math.max(1, math.floor(tonumber(stepObj.amount) or 1000))
+            local tankFluids = self:getFluidTankAmounts(tankSrc)
+            for fn, fa in pairs(tankFluids) do
+                if fa >= reqAmt and self:fluidMatchesMatcher(fn, stepObj.fluid) then
+                    return { mode = "DYNAMIC_SPOUT", depot = st.dynamicSpoutDepot, spout = st.dynamicSpout }, nil
+                end
+            end
+        end
+    end
 
     -- 1. Live-read wired Spouts linked via stations.spoutLinks[spoutName] = depotName
     for spoutPeriph, depotName in pairs(st.spoutLinks or {}) do
