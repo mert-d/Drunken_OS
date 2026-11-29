@@ -146,12 +146,18 @@ local function readSerializedTable(path)
     return nil
 end
 
-local function writeSerializedTable(path, tbl)
+local function writeSerializedTable(path, tbl, compact)
     if not (fs and fs.open and textutils and textutils.serialize) then
         return false, "fs or textutils unavailable"
     end
     ensureParentDir(path)
-    local okSer, raw = pcall(textutils.serialize, tbl)
+    local okSer, raw
+    if compact then
+        okSer, raw = pcall(textutils.serialize, tbl, { compact = true })
+    end
+    if not (okSer and type(raw) == "string") then
+        okSer, raw = pcall(textutils.serialize, tbl)
+    end
     if not (okSer and type(raw) == "string") then return false, "serialize failed" end
     local okOpen, f = pcall(fs.open, path, "w")
     if not (okOpen and f) then return false, "failed to open: " .. tostring(path) end
@@ -432,7 +438,7 @@ function SequencedCore:loadRecipes()
 end
 
 function SequencedCore:saveRecipes()
-    return writeSerializedTable(self.recipesPath, self.recipes)
+    return writeSerializedTable(self.recipesPath, self.recipes, true)
 end
 
 function SequencedCore:importDefaultRecipes(opts)
@@ -499,6 +505,25 @@ function SequencedCore:deleteRecipe(keyOrName)
     return true
 end
 
+local function recipeEffectiveCount(rec)
+    local c = tonumber(rec and rec.totalCount) or 0
+    if type(rec) == "table" and type(rec.sequence) == "table" then
+        for _, st in ipairs(rec.sequence) do
+            if type(st) == "table" and st.type == "deploying" and st.keepHeldItem then
+                c = c + 1
+            end
+        end
+    end
+    return c
+end
+
+local function isPreferredResultNamespace(resId)
+    local s = tostring(resId or "")
+    return s:find("^create:") ~= nil
+        or s:find("^ftbmaterials:") ~= nil
+        or s:find("^create_new_age:") ~= nil
+end
+
 function SequencedCore:getSortedRecipes()
     local curCount = 0
     for _ in pairs(self.recipes) do
@@ -512,11 +537,11 @@ function SequencedCore:getSortedRecipes()
         table.insert(list, rec)
     end
     table.sort(list, function(a, b)
-        local ca = tonumber(a.totalCount) or 0
-        local cb = tonumber(b.totalCount) or 0
+        local ca = recipeEffectiveCount(a)
+        local cb = recipeEffectiveCount(b)
         if ca ~= cb then return ca > cb end
-        local ac = tostring(a.result or ""):find("^create:") ~= nil
-        local bc = tostring(b.result or ""):find("^create:") ~= nil
+        local ac = isPreferredResultNamespace(a.result)
+        local bc = isPreferredResultNamespace(b.result)
         if ac ~= bc then return ac end
         return tostring(a.name or "") < tostring(b.name or "")
     end)
@@ -904,65 +929,107 @@ function SequencedCore:itemMatchesMatcher(itemName, matcher)
     return type(cached) == "table" and cached[tagName] == true
 end
 
-function SequencedCore:matchRecipe(invCounts)
+function SequencedCore:matchRecipe(invCounts, opts)
     if type(invCounts) ~= "table" then return nil end
+    local minTotal = (type(opts) == "table" and tonumber(opts.minTotalCount)) or 1
     local invItemNames = {}
     for itemName, cnt in pairs(invCounts) do
         if (tonumber(cnt) or 0) > 0 then table.insert(invItemNames, itemName) end
     end
     table.sort(invItemNames)
 
+    local deployerName = self.cfg.stations and self.cfg.stations.deployer
+    local heldItem, heldSlot = nil, nil
+    if type(deployerName) == "string" and deployerName ~= "" and isPeriphPresent(deployerName) then
+        heldItem, heldSlot = self:readDepotItem(deployerName)
+        if heldItem and heldItem.name and self.tagCache[heldItem.name] == nil then
+            self:ensureItemTags(deployerName, heldSlot or 1, heldItem.name)
+        end
+    end
+
     local fallbackCandidate = nil
     for _, rec in ipairs(self:getSortedRecipes()) do
-        local pool = {}
-        for _, itemName in ipairs(invItemNames) do
-            pool[itemName] = tonumber(invCounts[itemName]) or 0
-        end
-
-        local exactMatchers, tagMatchers = {}, {}
-        for matcher, qty in pairs(rec.ingredients or {}) do
-            local reqQty = tonumber(qty) or 0
-            if reqQty > 0 then
-                if type(matcher) == "string" and matcher:sub(1, 1) == "#" then
-                    table.insert(tagMatchers, { matcher = matcher, qty = reqQty })
-                else
-                    table.insert(exactMatchers, { matcher = matcher, qty = reqQty })
-                end
+        if recipeEffectiveCount(rec) >= minTotal then
+            local pool = {}
+            for _, itemName in ipairs(invItemNames) do
+                pool[itemName] = tonumber(invCounts[itemName]) or 0
             end
-        end
-        table.sort(tagMatchers, function(a, b) return a.matcher < b.matcher end)
 
-        local okIngredients = true
-        for _, req in ipairs(exactMatchers) do
-            local avail = pool[req.matcher] or 0
-            if avail < req.qty then okIngredients = false; break end
-            pool[req.matcher] = avail - req.qty
-        end
-
-        if okIngredients then
-            for _, req in ipairs(tagMatchers) do
-                local needed = req.qty
-                for _, itemName in ipairs(invItemNames) do
-                    local avail = pool[itemName] or 0
-                    if avail > 0 and self:itemMatchesMatcher(itemName, req.matcher) then
-                        local take = math.min(avail, needed)
-                        pool[itemName] = avail - take
-                        needed = needed - take
-                        if needed <= 0 then break end
+            local exactMatchers, tagMatchers = {}, {}
+            for matcher, qty in pairs(rec.ingredients or {}) do
+                local reqQty = tonumber(qty) or 0
+                if reqQty > 0 then
+                    if type(matcher) == "string" and matcher:sub(1, 1) == "#" then
+                        table.insert(tagMatchers, { matcher = matcher, qty = reqQty })
+                    else
+                        table.insert(exactMatchers, { matcher = matcher, qty = reqQty })
                     end
                 end
-                if needed > 0 then okIngredients = false; break end
             end
-        end
+            table.sort(tagMatchers, function(a, b) return a.matcher < b.matcher end)
 
-        if okIngredients then
-            local okSt = self:validateRecipeStations(rec)
-            if okSt then
-                if self:hasEnoughDynamicSpoutFluids(rec) then
-                    return rec
+            local okIngredients = true
+            for _, req in ipairs(exactMatchers) do
+                local avail = pool[req.matcher] or 0
+                if avail < req.qty then okIngredients = false; break end
+                pool[req.matcher] = avail - req.qty
+            end
+
+            if okIngredients then
+                for _, req in ipairs(tagMatchers) do
+                    local needed = req.qty
+                    for _, itemName in ipairs(invItemNames) do
+                        local avail = pool[itemName] or 0
+                        if avail > 0 and self:itemMatchesMatcher(itemName, req.matcher) then
+                            local take = math.min(avail, needed)
+                            pool[itemName] = avail - take
+                            needed = needed - take
+                            if needed <= 0 then break end
+                        end
+                    end
+                    if needed > 0 then okIngredients = false; break end
                 end
-            elseif not fallbackCandidate then
-                fallbackCandidate = rec
+            end
+
+            -- Verify non-consumed held tools/molds (keepHeldItem = true) are in Deployer or Input pool
+            if okIngredients and type(rec.sequence) == "table" then
+                for _, st in ipairs(rec.sequence) do
+                    if type(st) == "table" and st.type == "deploying" and st.keepHeldItem and type(st.item) == "string" then
+                        local inDeployer = (heldItem ~= nil and self:itemMatchesMatcher(heldItem.name, st.item))
+                        if not inDeployer then
+                            local foundInPool = false
+                            if st.item:sub(1, 1) ~= "#" then
+                                if (pool[st.item] or 0) >= 1 then
+                                    pool[st.item] = pool[st.item] - 1
+                                    foundInPool = true
+                                end
+                            else
+                                for _, itemName in ipairs(invItemNames) do
+                                    if (pool[itemName] or 0) >= 1 and self:itemMatchesMatcher(itemName, st.item) then
+                                        pool[itemName] = pool[itemName] - 1
+                                        foundInPool = true
+                                        break
+                                    end
+                                end
+                            end
+                            if not foundInPool then
+                                okIngredients = false
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+
+            if okIngredients then
+                local okSt = self:validateRecipeStations(rec)
+                if okSt then
+                    if self:hasEnoughDynamicSpoutFluids(rec) then
+                        return rec
+                    end
+                elseif not fallbackCandidate then
+                    fallbackCandidate = rec
+                end
             end
         end
     end
@@ -1426,7 +1493,7 @@ function SequencedCore:executeMoveToStation()
     return { action = "MOVED", recipe = rec.name, loop = job.loop, stepIdx = job.stepIdx }
 end
 
-function SequencedCore:step()
+function SequencedCore:step(opts)
     if self.paused then
         self.status = "PAUSED"
         return { action = "PAUSED" }
@@ -1449,7 +1516,7 @@ function SequencedCore:step()
         end
 
         self:cacheInventoryTags(self.cfg.inputName, invSlots)
-        local matched = self:matchRecipe(invCounts)
+        local matched = self:matchRecipe(invCounts, opts)
         if not matched then
             self.status = "IDLE"
             self.lastError = nil

@@ -1819,6 +1819,46 @@ local function runSequenced(context)
         end
     end
 
+    local function stepCombinedEngines(applyToast)
+        local hasBasins = basinCore and basinCore:hasAnyConfiguredBasin()
+        if core.activeJob or not hasBasins then
+            local res = core:step()
+            if applyToast and res then
+                if res.action == "FINISHED" then
+                    setToast("Tamamlandi: " .. tostring(res.recipe))
+                elseif res.action == "SCRAP" then
+                    setToast(core.lastAction)
+                elseif (res.action == "ERROR" or res.action == "TIMEOUT" or res.action == "MISSING_STATION") and res.error then
+                    setToast("HATA: " .. tostring(res.error))
+                end
+            end
+            cachedStat = core.lastStationStatus or core:getStationStatus()
+            stepBasinCoRunner()
+            return
+        end
+
+        -- Priority when idle with Basins configured:
+        -- 1) Multi-item Sequenced/Deployer recipes (totalCount >= 2, e.g. Copper Circuit, Precision Mechanism)
+        -- 2) Basin Mixing/Compacting recipes (e.g. Brass Ingot = copper + zinc, Blank Circuit)
+        -- 3) Single-item Depot recipes (totalCount == 1, e.g. Plates, Sturdy Sheet, Blaze Cake)
+        local res = core:step({ minTotalCount = 2 })
+        cachedStat = core.lastStationStatus or core:getStationStatus()
+        stepBasinCoRunner()
+        if not core.activeJob and res and res.action == "WAITING_ITEMS" then
+            res = core:step()
+            cachedStat = core.lastStationStatus or core:getStationStatus()
+        end
+        if applyToast and res then
+            if res.action == "FINISHED" then
+                setToast("Tamamlandi: " .. tostring(res.recipe))
+            elseif res.action == "SCRAP" then
+                setToast(core.lastAction)
+            elseif (res.action == "ERROR" or res.action == "TIMEOUT" or res.action == "MISSING_STATION") and res.error then
+                setToast("HATA: " .. tostring(res.error))
+            end
+        end
+    end
+
     local function handleTick()
         if uiMode == "CALIBRATE" then
             if isBasinCalStage(calStage) then
@@ -1842,23 +1882,12 @@ local function runSequenced(context)
             renderAll(false, false)
         elseif uiMode == "SETTINGS" then
             if not core.paused then
-                core:step()
-                cachedStat = core.lastStationStatus or cachedStat
-                stepBasinCoRunner()
+                stepCombinedEngines(false)
             end
             core:maybeBroadcastHeartbeat()
             renderMonitorsOnly(false, cachedStat)
         else
-            local res = core:step()
-            if res and res.action == "FINISHED" then
-                setToast("Tamamlandi: " .. tostring(res.recipe))
-            elseif res and res.action == "SCRAP" then
-                setToast(core.lastAction)
-            elseif res and (res.action == "ERROR" or res.action == "TIMEOUT" or res.action == "MISSING_STATION") and res.error then
-                setToast("HATA: " .. tostring(res.error))
-            end
-            cachedStat = core.lastStationStatus or core:getStationStatus()
-            stepBasinCoRunner()
+            stepCombinedEngines(true)
             if basinCore and not basinCore.lastBasinStatus then
                 cachedBasinStat = basinCore:getBasinStatus(cachedStat.inputCount, cachedStat.inputOk)
             end

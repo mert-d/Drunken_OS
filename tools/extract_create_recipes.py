@@ -163,7 +163,17 @@ def parse_mechanical_recipe(data, max_width, max_height):
     }, None
 
 
-def parse_sequenced_recipe(data):
+def is_installed_item_id(item_id, installed_mods):
+    if not installed_mods or not isinstance(item_id, str) or ":" not in item_id:
+        return True
+    mod_ns = item_id.split(":", 1)[0].lstrip("#")
+    return mod_ns in installed_mods
+
+
+def parse_sequenced_recipe(data, installed_mods=None):
+    if not check_mod_conditions(data.get("neoforge:conditions") or data.get("conditions"), installed_mods):
+        return None, "unmet_mod_condition"
+
     base_ing = normalize_ingredient(data.get("ingredient"))
     if not base_ing:
         return None, "missing_base_ingredient"
@@ -179,6 +189,8 @@ def parse_sequenced_recipe(data):
     result_id, result_count = extract_result(results_list[0])
     if not result_id:
         return None, "missing_result_id"
+    if not is_installed_item_id(result_id, installed_mods):
+        return None, "uninstalled_result_mod"
 
     loops = max(1, int(data.get("loops") or 1))
     chance = compute_primary_chance(results_list)
@@ -240,6 +252,90 @@ def parse_sequenced_recipe(data):
         "baseIngredient": base_ing,
         "transitionalItem": trans_id,
         "loops": loops,
+        "totalCount": total_count,
+        "ingredients": ingredients,
+        "sequence": sequence,
+    }, None
+
+
+def parse_standalone_depot_recipe(data, rtype, installed_mods=None):
+    """Extract 1-step Create Depot recipes (deploying, item_application, filling, pressing)."""
+    if not check_mod_conditions(data.get("neoforge:conditions") or data.get("conditions"), installed_mods):
+        return None, "unmet_mod_condition"
+
+    raw_ings = data.get("ingredients") or []
+    raw_fluid_ings = data.get("fluid_ingredients") or data.get("fluidIngredients") or []
+    results_list = data.get("results")
+    if not isinstance(results_list, list) or not results_list:
+        return None, "missing_results"
+
+    for obj in list(raw_ings) + list(raw_fluid_ings) + list(results_list):
+        if isinstance(obj, dict) and "components" in obj:
+            return None, "component_nbt_specific"
+
+    result_id, result_count = extract_result(results_list[0])
+    if not result_id:
+        return None, "missing_result_id"
+    if not is_installed_item_id(result_id, installed_mods):
+        return None, "uninstalled_result_mod"
+
+    chance = compute_primary_chance(results_list)
+
+    if rtype in ("create:deploying", "create:item_application"):
+        if len(raw_ings) < 2:
+            return None, "deploying_missing_held_item"
+        base_ing = normalize_ingredient(raw_ings[0])
+        held_matcher = normalize_ingredient(raw_ings[1])
+        if not base_ing or not held_matcher:
+            return None, "deploying_unresolved_item"
+        if held_matcher in ("#minecraft:axes", "minecraft:honeycomb", "minecraft:honeycomb_block"):
+            return None, "skipped_wax_or_scrape"
+
+        keep_held = bool(data.get("keep_held_item") or data.get("keepHeldItem"))
+        ingredients = {base_ing: 1}
+        total_count = 1
+        step_entry = {"type": "deploying", "item": held_matcher}
+        if keep_held:
+            step_entry["keepHeldItem"] = True
+        else:
+            ingredients[held_matcher] = ingredients.get(held_matcher, 0) + 1
+            total_count += 1
+        sequence = [step_entry]
+
+    elif rtype == "create:filling":
+        if not raw_ings:
+            return None, "filling_missing_base"
+        base_ing = normalize_ingredient(raw_ings[0])
+        fluid_spec = raw_ings[1] if len(raw_ings) >= 2 else (raw_fluid_ings[0] if raw_fluid_ings else None)
+        fluid_id = normalize_fluid(fluid_spec)
+        if not base_ing or not fluid_id:
+            return None, "filling_unresolved"
+        fluid_amt = max(1, int(fluid_spec.get("amount") or 1000)) if isinstance(fluid_spec, dict) else 1000
+        ingredients = {base_ing: 1}
+        total_count = 1
+        sequence = [{"type": "filling", "fluid": fluid_id, "amount": fluid_amt}]
+
+    elif rtype == "create:pressing":
+        if len(raw_ings) != 1:
+            return None, "pressing_invalid_ingredients"
+        base_ing = normalize_ingredient(raw_ings[0])
+        if not base_ing:
+            return None, "pressing_unresolved_base"
+        ingredients = {base_ing: 1}
+        total_count = 1
+        sequence = [{"type": "pressing"}]
+
+    else:
+        return None, f"unsupported_depot_type:{rtype}"
+
+    return {
+        "name": humanize_item_id(result_id),
+        "result": result_id,
+        "resultCount": result_count,
+        "chance": chance,
+        "baseIngredient": base_ing,
+        "transitionalItem": "",
+        "loops": 1,
         "totalCount": total_count,
         "ingredients": ingredients,
         "sequence": sequence,
@@ -398,11 +494,17 @@ def process_raw_json(
         else:
             stats["skipped_invalid"].append((recipe_id, reason))
     elif rtype == "create:sequenced_assembly":
-        parsed, reason = parse_sequenced_recipe(data)
+        parsed, reason = parse_sequenced_recipe(data, installed_mods)
         if parsed:
-            seq_raw[recipe_id] = parsed
+            seq_raw[f"seq::{recipe_id}"] = parsed
         elif reason and reason.startswith("unsupported_step:"):
             stats["skipped_unsupported_seq"].append((recipe_id, reason))
+        else:
+            stats["skipped_invalid_seq"].append((recipe_id, reason))
+    elif rtype in ("create:deploying", "create:item_application", "create:filling", "create:pressing"):
+        parsed, reason = parse_standalone_depot_recipe(data, rtype, installed_mods)
+        if parsed:
+            seq_raw[f"depot::{recipe_id}"] = parsed
         else:
             stats["skipped_invalid_seq"].append((recipe_id, reason))
     elif rtype in ("create:mixing", "create:compacting"):
@@ -563,6 +665,80 @@ def format_lua_db(db):
     return "\n".join(lines) + "\n"
 
 
+def format_lua_sequenced_db(db):
+    """Compact 1-line-per-recipe Lua table serializer to stay well within CC:Tweaked 1 MB disk quota."""
+    lines = ["{"]
+    keys = sorted(db.keys())
+    for idx, key in enumerate(keys):
+        rec = db[key]
+        parts = [
+            f"name={lua_quote(rec['name'])}",
+            f"result={lua_quote(rec['result'])}",
+        ]
+        if int(rec.get("resultCount", 1)) != 1:
+            parts.append(f"resultCount={int(rec['resultCount'])}")
+        if float(rec.get("chance", 1.0)) < 0.9999:
+            parts.append(f"chance={rec['chance']}")
+        parts.append(f"baseIngredient={lua_quote(rec['baseIngredient'])}")
+        if rec.get("transitionalItem"):
+            parts.append(f"transitionalItem={lua_quote(rec['transitionalItem'])}")
+        if int(rec.get("loops", 1)) != 1:
+            parts.append(f"loops={int(rec['loops'])}")
+        parts.append(f"totalCount={int(rec['totalCount'])}")
+
+        ing_parts = [
+            f"[{lua_quote(mat)}]={int(rec['ingredients'][mat])}"
+            for mat in sorted(rec["ingredients"].keys())
+        ]
+        parts.append("ingredients={" + ",".join(ing_parts) + "}")
+
+        seq_parts = []
+        for step in rec["sequence"]:
+            fields = [f"type={lua_quote(step['type'])}"]
+            if "item" in step:
+                fields.append(f"item={lua_quote(step['item'])}")
+            if "fluid" in step:
+                fields.append(f"fluid={lua_quote(step['fluid'])}")
+            if "amount" in step:
+                fields.append(f"amount={int(step['amount'])}")
+            if step.get("keepHeldItem"):
+                fields.append("keepHeldItem=true")
+            seq_parts.append("{" + ",".join(fields) + "}")
+        parts.append("sequence={" + ",".join(seq_parts) + "}")
+
+        comma = "," if idx < len(keys) - 1 else ""
+        lines.append(f"  [{lua_quote(key)}]={{ " + ", ".join(parts) + f" }}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def dedupe_seq_by_signature(seq_raw):
+    """Later datapack/KubeJS recipes with identical inputs + step sequence override shadowed JAR recipes."""
+    by_sig = {}
+    sig_to_rid = {}
+    for rid, rec in seq_raw.items():
+        seq_sig = tuple(
+            (
+                s.get("type", ""),
+                s.get("item", ""),
+                s.get("fluid", ""),
+                int(s.get("amount") or 0),
+                bool(s.get("keepHeldItem")),
+            )
+            for s in rec.get("sequence", [])
+        )
+        sig = (
+            tuple(sorted(rec.get("ingredients", {}).items())),
+            seq_sig,
+            int(rec.get("loops") or 1),
+        )
+        if sig in sig_to_rid:
+            del by_sig[sig_to_rid[sig]]
+        sig_to_rid[sig] = rid
+        by_sig[rid] = rec
+    return by_sig
+
+
 def format_lua_basin_db(db):
     lines = ["{"]
     keys = sorted(db.keys())
@@ -683,7 +859,7 @@ def extract_all_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
 
     return (
         build_final_db(mech_raw),
-        build_final_db(seq_raw),
+        build_final_db(dedupe_seq_by_signature(seq_raw)),
         build_final_db(dedupe_basin_by_signature(basin_raw)),
         stats,
     )
@@ -747,7 +923,7 @@ def main():
         seq_output = args.output if (args.type == "sequenced" and args.output != "data/crafter_recipes_default.db") else args.sequenced_output
         seq_path = Path(seq_output)
         seq_path.parent.mkdir(parents=True, exist_ok=True)
-        seq_text = format_lua_db(seq_db)
+        seq_text = format_lua_sequenced_db(seq_db)
         seq_path.write_text(seq_text, encoding="utf-8")
         print(f"Sequenced exported    : {len(seq_db)} -> {seq_path} ({len(seq_text.encode('utf-8'))} bytes)")
         print(f"Sequenced unsupported : {len(stats['skipped_unsupported_seq'])}")

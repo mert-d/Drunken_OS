@@ -522,7 +522,7 @@ local okAll, errAll = pcall(function()
                 }
             }
         })
-        assert_true(core.autoImportedDefaultCount >= 350, "Auto-imported FTB Skies 2 sequenced DB (" .. tostring(core.autoImportedDefaultCount) .. ")")
+        assert_true(core.autoImportedDefaultCount >= 250, "Auto-imported FTB Skies 2 sequenced DB (" .. tostring(core.autoImportedDefaultCount) .. ")")
 
         env.periphs["sophisticatedstorage:barrel_0"]._slots[1] = { name = "create:powdered_obsidian", count = 1 }
 
@@ -789,6 +789,98 @@ local okAll, errAll = pcall(function()
         local fin = core:step()
         assert_eq(fin.action, "FINISHED", "Dual-fluid single Dynamic Spout recipe finished!")
         assert_eq(env.periphs["extendedae:ex_pattern_provider_0"]._slots[1].name, "nep:hardened_obsidian_plate", "Finished plate returned to AE2")
+    end
+
+    -- 7. test_standalone_deploying_copper_circuit_and_mold_safety
+    do
+        print("[7] test_standalone_deploying_copper_circuit_and_mold_safety")
+        local env = createSeqEnv({
+            itemTags = {
+                ["minecraft:gold_ingot"]   = { ["c:ingots/gold"] = true },
+                ["minecraft:copper_ingot"] = { ["c:ingots/copper"] = true },
+                ["ftbmaterials:zinc_ingot"] = { ["c:ingots/zinc"] = true }
+            }
+        })
+        local fReal = assert(io.open("data/sequenced_recipes_default.db", "r"), "data/sequenced_recipes_default.db exists")
+        env.files["/data/sequenced_recipes_default.db"] = fReal:read("*a")
+        fReal:close()
+
+        package.loaded["lib.sequenced_core"] = nil
+        local SequencedCore = require("lib.sequenced_core")
+        local core = SequencedCore.new({
+            autoLoad = true,
+            config = {
+                nodeId = "SEQ-01",
+                inputName = "sophisticatedstorage:barrel_0",
+                ae2Name = "extendedae:ex_pattern_provider_0",
+                stations = {
+                    deployer = "create:deployer_0",
+                    deployerDepot = "create:depot_0",
+                    pressDepot = "create:depot_1"
+                }
+            }
+        })
+
+        -- A) Copper Circuit standalone 1-step deploying from real FTB Skies 2 DB
+        local ccRec = core.recipes["create_new_age:copper_circuit"]
+        assert_true(ccRec ~= nil, "Real DB contains create_new_age:copper_circuit")
+        assert_eq(ccRec.baseIngredient, "create_new_age:blank_circuit", "Copper Circuit base == blank_circuit")
+        assert_eq(ccRec.sequence[1].item, "ftbskies2aerocompanion:overcharged_copper_wire", "Copper Circuit held == overcharged_copper_wire")
+
+        local barrel = env.periphs["sophisticatedstorage:barrel_0"]
+        local dep = env.periphs["create:deployer_0"]
+        local dDepot = env.periphs["create:depot_0"]
+        local pDepot = env.periphs["create:depot_1"]
+        local ae2 = env.periphs["extendedae:ex_pattern_provider_0"]
+
+        barrel._slots[1] = { name = "create_new_age:blank_circuit", count = 1 }
+        barrel._slots[2] = { name = "ftbskies2aerocompanion:overcharged_copper_wire", count = 1 }
+
+        local mv = core:step({ minTotalCount = 2 })
+        assert_eq(mv.action, "MOVED", "Copper Circuit matched with minTotalCount=2 and moved to Deployer")
+        assert_eq(dDepot._slots[1].name, "create_new_age:blank_circuit", "blank_circuit placed on deployerDepot")
+        assert_eq(dep._slots[1].name, "ftbskies2aerocompanion:overcharged_copper_wire", "overcharged_copper_wire fed to deployer hand")
+
+        -- Simulate Create Deployer strike
+        dep._slots[1] = nil
+        dDepot._slots[1] = { name = "create_new_age:copper_circuit", count = 1 }
+        local finCC = core:step()
+        assert_eq(finCC.action, "FINISHED", "Copper Circuit finished in 1 step")
+        assert_eq(ae2._slots[1].name, "create_new_age:copper_circuit", "Copper Circuit pushed to AE2 Pattern Provider")
+        ae2._slots = {}
+
+        -- B) Mold safety: 1x gold_ingot WITHOUT spell_casing_mold presses into gold_plate (no false mold match!)
+        barrel._slots = { [1] = { name = "minecraft:gold_ingot", count = 1 } }
+        assert_eq(core:step({ minTotalCount = 2 }).action, "WAITING_ITEMS", "1x gold_ingot skipped when minTotalCount=2")
+        local mvGold = core:step()
+        assert_eq(mvGold.action, "MOVED", "1x gold_ingot matched standalone pressing")
+        assert_eq(pDepot._slots[1].name, "minecraft:gold_ingot", "gold_ingot placed on pressDepot (not deployerDepot)")
+        pDepot._slots[1] = { name = "ftbmaterials:gold_plate", count = 1 }
+        assert_eq(core:step().action, "FINISHED", "Gold Plate finished")
+        assert_eq(ae2._slots[1].name, "ftbmaterials:gold_plate", "Gold Plate returned to AE2")
+        ae2._slots = {}
+
+        -- C) With spell_casing_mold present, gold_ingot + mold matches empty_advanced_spellcaster_casing (count=16)!
+        barrel._slots = {
+            [1] = { name = "minecraft:gold_ingot", count = 1 },
+            [2] = { name = "apprenticecodex:spell_casing_mold", count = 1 }
+        }
+        local mvMold = core:step({ minTotalCount = 2 })
+        assert_eq(mvMold.action, "MOVED", "gold_ingot + spell_casing_mold matched mold deploying with effectiveCount=2")
+        assert_eq(dep._slots[1].name, "apprenticecodex:spell_casing_mold", "Mold fed to deployer")
+        dDepot._slots[1] = { name = "apprenticecodex:empty_advanced_spellcaster_casing", count = 16 }
+        assert_eq(core:step().action, "FINISHED", "Mold casing finished")
+        assert_eq(ae2._slots[1].count, 16, "All 16 casings returned to AE2")
+        ae2._slots = {}
+        dep._slots = {}
+
+        -- D) Basin priority guard: copper_ingot + zinc_ingot waits on minTotalCount=2 so BasinCore can mix Brass Ingot!
+        barrel._slots = {
+            [1] = { name = "minecraft:copper_ingot", count = 1 },
+            [2] = { name = "ftbmaterials:zinc_ingot", count = 1 }
+        }
+        assert_eq(core:step({ minTotalCount = 2 }).action, "WAITING_ITEMS", "copper + zinc NOT stolen by 1-item copper_plate when minTotalCount=2")
+        assert_eq(barrel._slots[1].count, 1, "copper_ingot untouched for BasinCore Brass Ingot mixing")
     end
 end)
 
