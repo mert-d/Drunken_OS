@@ -335,6 +335,7 @@ function SequencedCore.new(opts)
     self.heartbeatInterval = 10.0
     self.autoImportedDefaultCount = 0
     self.lastStationStatus = nil
+    self.preloadedDeployerItem = nil
 
     if opts.autoLoad ~= false then
         self:loadConfig()
@@ -955,6 +956,34 @@ function SequencedCore:matchRecipe(invCounts, opts)
                 pool[itemName] = tonumber(invCounts[itemName]) or 0
             end
 
+            -- Account for batch items already pre-loaded in Deployer hand for 1-step deploying recipes
+            if heldItem and (tonumber(heldItem.count) or 0) > 0
+                and type(rec.sequence) == "table" and #rec.sequence == 1 then
+                local st1 = rec.sequence[1]
+                if st1 and st1.type == "deploying" and not st1.keepHeldItem
+                    and self:itemMatchesMatcher(heldItem.name, st1.item) then
+                    local hasBaseInBarrel = false
+                    if rec.baseIngredient:sub(1, 1) ~= "#" then
+                        hasBaseInBarrel = (pool[rec.baseIngredient] or 0) >= 1
+                    else
+                        for _, itemName in ipairs(invItemNames) do
+                            if (pool[itemName] or 0) >= 1 and self:itemMatchesMatcher(itemName, rec.baseIngredient) then
+                                hasBaseInBarrel = true
+                                break
+                            end
+                        end
+                    end
+                    if hasBaseInBarrel then
+                        local bonus = math.min(tonumber(heldItem.count) or 0, math.max(1, tonumber(rec.loops) or 1))
+                        if (pool[heldItem.name] or 0) == 0 then
+                            table.insert(invItemNames, heldItem.name)
+                            table.sort(invItemNames)
+                        end
+                        pool[heldItem.name] = (pool[heldItem.name] or 0) + bonus
+                    end
+                end
+            end
+
             local exactMatchers, tagMatchers = {}, {}
             for matcher, qty in pairs(rec.ingredients or {}) do
                 local reqQty = tonumber(qty) or 0
@@ -1233,10 +1262,34 @@ function SequencedCore:findMatchingInputSlot(invSlots, matcher)
     return nil, nil
 end
 
+function SequencedCore:reclaimPreloadedDeployer(keepMatcher)
+    if not self.preloadedDeployerItem then return 0 end
+    local deployerName = self.cfg.stations and self.cfg.stations.deployer
+    if type(deployerName) ~= "string" or deployerName == "" or not isPeriphPresent(deployerName) then
+        self.preloadedDeployerItem = nil
+        return 0
+    end
+    local heldItem, heldSlot = self:readDepotItem(deployerName)
+    if not heldItem then
+        self.preloadedDeployerItem = nil
+        return 0
+    end
+    if type(keepMatcher) == "string" and keepMatcher ~= "" and self:itemMatchesMatcher(heldItem.name, keepMatcher) then
+        return 0
+    end
+    local moved = self:returnItemToInput(deployerName, heldSlot or 1)
+    local afterItem = self:readDepotItem(deployerName)
+    if not afterItem then
+        self.preloadedDeployerItem = nil
+    end
+    return moved
+end
+
 function SequencedCore:resetActiveJob()
     if self.activeJob and self.activeJob.usedDynamicSpout then
         self:drainSpoutFluid(self.activeJob.usedDynamicSpout)
     end
+    self:reclaimPreloadedDeployer(nil)
     self.activeJob = nil
     self.lastError = nil
     self.status = self.paused and "PAUSED" or "IDLE"
@@ -1271,20 +1324,44 @@ local function pushDepotStackToTarget(srcDepot, targetName, slot, count)
     return total
 end
 
+local function readAllDepotStacks(depotName, fallbackReadFn, selfObj)
+    local stacks = {}
+    if type(depotName) ~= "string" or depotName == "" or not isPeriphPresent(depotName) then
+        return stacks
+    end
+    local okList, items = callPeriph(depotName, "list")
+    if okList and type(items) == "table" then
+        for _, slot in ipairs(sortedNumericKeys(items)) do
+            local it = items[slot]
+            if type(it) == "table" and it.name and (tonumber(it.count) or 0) > 0 then
+                table.insert(stacks, { slot = slot, name = it.name, count = tonumber(it.count), nbt = it.nbt })
+            end
+        end
+        if #stacks > 0 then return stacks end
+    end
+    local oneItem, oneSlot = fallbackReadFn(selfObj, depotName)
+    if oneItem then
+        table.insert(stacks, { slot = oneSlot or 1, name = oneItem.name, count = tonumber(oneItem.count) or 1, nbt = oneItem.nbt })
+    end
+    return stacks
+end
+
 function SequencedCore:finishActiveJob()
     local job = self.activeJob
     if not job then return { action = "IDLE" } end
 
     local finalDepot = job.currentDepot or job.targetDepot
-    local finalItem, finalSlot = self:readDepotItem(finalDepot)
-    if not finalItem then
+    local stacks = readAllDepotStacks(finalDepot, SequencedCore.readDepotItem, self)
+    if #stacks == 0 then
         self.activeJob = nil
         self.status = "ERROR"
         self.lastError = "Cikis urunu Depot'ta bulunamadi!"
         return { action = "ERROR", error = self.lastError }
     end
 
+    local finalItem = stacks[1]
     local rec = job.recipe
+    local batchDone = math.max(1, tonumber(job.batchCount) or 1)
     local ae2Name = self.cfg.ae2Name
     local ae2Ready = (type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name))
     local isDeterministic = ((tonumber(rec.chance) or 1.0) >= 0.9999)
@@ -1294,23 +1371,25 @@ function SequencedCore:finishActiveJob()
 
     if isPrimaryProduct then
         if ae2Ready then
-            local moved = pushDepotStackToTarget(finalDepot, ae2Name, finalSlot, finalItem.count)
-            if moved < (tonumber(finalItem.count) or 1) then
-                job.state = "FINISH_JOB"
-                self.status = "CRAFTING"
-                self.lastAction = "AE2 Provider dolu, iade bekleniyor..."
-                return { action = "WAITING_AE2", recipe = rec.name }
+            for _, st in ipairs(stacks) do
+                local moved = pushDepotStackToTarget(finalDepot, ae2Name, st.slot, st.count)
+                if moved < st.count then
+                    job.state = "FINISH_JOB"
+                    self.status = "CRAFTING"
+                    self.lastAction = "AE2 Provider dolu, iade bekleniyor..."
+                    return { action = "WAITING_AE2", recipe = rec.name }
+                end
             end
         end
-        self.totalCrafted = self.totalCrafted + 1
+        self.totalCrafted = self.totalCrafted + batchDone
         self.lastRecipe = rec.name
         self.lastCraftTs = safeEpochUtc()
         self.lastError = nil
         self.status = "IDLE"
-        self.lastAction = rec.name .. " -> OK"
+        self.lastAction = batchDone > 1 and string.format("%s x%d -> OK", rec.name, batchDone) or (rec.name .. " -> OK")
         self.activeJob = nil
         self:broadcastCraftEvent(rec.name)
-        return { action = "FINISHED", recipe = rec.name, result = finalItem.name, scrap = false }
+        return { action = "FINISHED", recipe = rec.name, result = finalItem.name, batchCount = batchDone, scrap = false }
     else
         -- Probabilistic scrap handling (only when rec.chance < 1.0)
         local trashName = self.cfg.trashName
@@ -1321,13 +1400,15 @@ function SequencedCore:finishActiveJob()
             dest = ae2Name
         end
         if dest then
-            local moved = pushDepotStackToTarget(finalDepot, dest, finalSlot, finalItem.count)
-            if moved < (tonumber(finalItem.count) or 1) and dest ~= ae2Name and ae2Ready then
-                dest = ae2Name
-                pushDepotStackToTarget(finalDepot, ae2Name, finalSlot, finalItem.count)
+            for _, st in ipairs(stacks) do
+                local moved = pushDepotStackToTarget(finalDepot, dest, st.slot, st.count)
+                if moved < st.count and dest ~= ae2Name and ae2Ready then
+                    dest = ae2Name
+                    pushDepotStackToTarget(finalDepot, ae2Name, st.slot, st.count - moved)
+                end
             end
         end
-        self.totalScraps = self.totalScraps + 1
+        self.totalScraps = self.totalScraps + batchDone
         self.lastError = nil
         self.status = "IDLE"
         self.lastAction = "UYARI: Sansli tarif hurda uretti! (" .. finalLeaf .. ")"
@@ -1411,28 +1492,21 @@ function SequencedCore:executeMoveToStation()
         job.usedDynamicSpout = spoutName
     end
 
-    -- 1. Place base item (Loop 1, Step 1) or transfer transitionalItem from currentDepot -> targetDepot
-    if job.currentDepot == nil then
-        local baseSlot, baseInfo = self:findMatchingInputSlot(invSlots, rec.baseIngredient)
-        if not baseSlot or not baseInfo then
-            self.activeJob = nil
-            self.status = "ERROR"
-            self.lastError = "Ana malzeme eksik: " .. tostring(rec.baseIngredient)
-            return { action = "ERROR", error = self.lastError }
+    -- 1 & 2. Prepare Base / Station Move + Deployer Hand Feed (with bulk Press & batch Deployer pre-load)
+    local deployerName = (seqStep.type == "deploying") and (self.cfg.stations and self.cfg.stations.deployer) or nil
+    if deployerName then
+        local curHeld, curHeldSlot = self:readDepotItem(deployerName)
+        if curHeld and not self:itemMatchesMatcher(curHeld.name, seqStep.item) then
+            self:returnItemToInput(deployerName, curHeldSlot or 1)
+            self.preloadedDeployerItem = nil
+            _, invSlots, invTotal, invOk = self:getInventoryCounts(inputName)
+            self:cacheInventoryTags(inputName, invSlots)
         end
-        job.prevName = baseInfo.name
-        job.prevNbt = baseInfo.nbt
+    end
 
-        local okPush, moved = callPeriph(inputName, "pushItems", targetDepot, baseSlot, 1, 1)
-        if not okPush or (tonumber(moved) or 0) < 1 then
-            self.paused = true
-            self.status = "ERROR"
-            self.lastError = "Depot'a ana malzeme itilemedi: " .. tostring(targetDepot)
-            return { action = "ERROR", error = self.lastError }
-        end
-        invSlots[baseSlot].count = invSlots[baseSlot].count - 1
-        job.currentDepot = targetDepot
-    else
+    local isBulkPress = (job.currentDepot == nil and rec.loops == 1 and #rec.sequence == 1 and seqStep.type == "pressing")
+
+    if job.currentDepot ~= nil then
         local curItem, curSlot = self:readDepotItem(job.currentDepot)
         if not curItem then
             self.paused = true
@@ -1453,35 +1527,159 @@ function SequencedCore:executeMoveToStation()
             end
             job.currentDepot = targetDepot
         end
-    end
 
-    -- 2. If deploying step, feed 1 item to Deployer hand (unless keepHeldItem and already holding it)
-    if seqStep.type == "deploying" then
-        local deployerName = self.cfg.stations.deployer
-        local needFeed = true
-        if seqStep.keepHeldItem then
+        if deployerName then
             local heldItem = self:readDepotItem(deployerName)
-            if heldItem and self:itemMatchesMatcher(heldItem.name, seqStep.item) then
-                needFeed = false
+            local alreadyReady = (heldItem ~= nil and (tonumber(heldItem.count) or 0) >= 1 and self:itemMatchesMatcher(heldItem.name, seqStep.item))
+            if not alreadyReady then
+                local depSlot = self:findMatchingInputSlot(invSlots, seqStep.item)
+                if not depSlot then
+                    self.paused = true
+                    self.status = "ERROR"
+                    self.lastError = "Deployer malzemesi eksik: " .. tostring(seqStep.item)
+                    return { action = "ERROR", error = self.lastError }
+                end
+                local okFeed, fed = callPeriph(inputName, "pushItems", deployerName, depSlot, 1, 1)
+                if not okFeed or (tonumber(fed) or 0) < 1 then
+                    self.paused = true
+                    self.status = "ERROR"
+                    self.lastError = "Deployer eline malzeme itilemedi!"
+                    return { action = "ERROR", error = self.lastError }
+                end
+                invSlots[depSlot].count = invSlots[depSlot].count - 1
             end
         end
-        if needFeed then
-            local depSlot = self:findMatchingInputSlot(invSlots, seqStep.item)
-            if not depSlot then
-                self.paused = true
-                self.status = "ERROR"
-                self.lastError = "Deployer malzemesi eksik: " .. tostring(seqStep.item)
-                return { action = "ERROR", error = self.lastError }
-            end
-            local okFeed, fed = callPeriph(inputName, "pushItems", deployerName, depSlot, 1, 1)
-            if not okFeed or (tonumber(fed) or 0) < 1 then
-                self.paused = true
-                self.status = "ERROR"
-                self.lastError = "Deployer eline malzeme itilemedi!"
-                return { action = "ERROR", error = self.lastError }
-            end
-            invSlots[depSlot].count = invSlots[depSlot].count - 1
+    elseif isBulkPress then
+        -- Standalone Press Depot: push up to 64 matching items at once so Create Press crushes the whole stack in 1 hit!
+        local baseSlot, baseInfo = self:findMatchingInputSlot(invSlots, rec.baseIngredient)
+        if not baseSlot or not baseInfo then
+            self.activeJob = nil
+            self.status = "ERROR"
+            self.lastError = "Ana malzeme eksik: " .. tostring(rec.baseIngredient)
+            return { action = "ERROR", error = self.lastError }
         end
+        local maxBatch = math.max(1, math.floor(64 / math.max(1, tonumber(rec.resultCount) or 1)))
+        local pushedTotal = 0
+        for _, slot in ipairs(sortedNumericKeys(invSlots)) do
+            local inf = invSlots[slot]
+            if inf and inf.count > 0 and inf.name == baseInfo.name and inf.nbt == baseInfo.nbt then
+                local want = math.min(inf.count, maxBatch - pushedTotal)
+                if want > 0 then
+                    local okP, mv = callPeriph(inputName, "pushItems", targetDepot, slot, want, 1)
+                    local got = (okP and tonumber(mv)) or 0
+                    if got > 0 then
+                        inf.count = inf.count - got
+                        pushedTotal = pushedTotal + got
+                    end
+                    if got < want or pushedTotal >= maxBatch then break end
+                end
+            end
+        end
+        if pushedTotal < 1 then
+            self.paused = true
+            self.status = "ERROR"
+            self.lastError = "Depot'a ana malzeme itilemedi: " .. tostring(targetDepot)
+            return { action = "ERROR", error = self.lastError }
+        end
+        job.batchCount = pushedTotal
+        job.prevName = baseInfo.name
+        job.prevNbt = baseInfo.nbt
+        job.currentDepot = targetDepot
+    else
+        -- Loop 1, Step 1: Plan base item -> Depot AND (if deploying) batch held stack -> Deployer in parallel!
+        local baseSlot, baseInfo = self:findMatchingInputSlot(invSlots, rec.baseIngredient)
+        if not baseSlot or not baseInfo then
+            self.activeJob = nil
+            self.status = "ERROR"
+            self.lastError = "Ana malzeme eksik: " .. tostring(rec.baseIngredient)
+            return { action = "ERROR", error = self.lastError }
+        end
+
+        -- Count total base items available (for sizing Deployer batch pre-load) BEFORE reserving 1 base item
+        local totalBaseAvail = 0
+        for _, slot in ipairs(sortedNumericKeys(invSlots)) do
+            local inf = invSlots[slot]
+            if inf and inf.count > 0 and self:itemMatchesMatcher(inf.name, rec.baseIngredient) then
+                totalBaseAvail = totalBaseAvail + inf.count
+            end
+        end
+        invSlots[baseSlot].count = invSlots[baseSlot].count - 1
+
+        local depPlan = {}
+        local depPlanItemName = nil
+        if deployerName then
+            local heldItem = self:readDepotItem(deployerName)
+            local heldReady = (heldItem ~= nil and (tonumber(heldItem.count) or 0) >= 1 and self:itemMatchesMatcher(heldItem.name, seqStep.item))
+            if not heldReady then
+                local desiredFeed = 1
+                if not seqStep.keepHeldItem and #rec.sequence == 1 then
+                    desiredFeed = math.min(64, math.max(1, totalBaseAvail * math.max(1, tonumber(rec.loops) or 1)))
+                end
+                local planned = 0
+                for _, slot in ipairs(sortedNumericKeys(invSlots)) do
+                    local inf = invSlots[slot]
+                    if inf and inf.count > 0 and self:itemMatchesMatcher(inf.name, seqStep.item) then
+                        if depPlanItemName == nil or (inf.name == depPlanItemName) then
+                            depPlanItemName = inf.name
+                            local take = math.min(inf.count, desiredFeed - planned)
+                            if take > 0 then
+                                table.insert(depPlan, { slot = slot, qty = take })
+                                inf.count = inf.count - take
+                                planned = planned + take
+                            end
+                            if planned >= desiredFeed then break end
+                        end
+                    end
+                end
+                if planned < 1 then
+                    self.paused = true
+                    self.status = "ERROR"
+                    self.lastError = "Deployer malzemesi eksik: " .. tostring(seqStep.item)
+                    return { action = "ERROR", error = self.lastError }
+                end
+            end
+        end
+
+        local baseMoved = 0
+        local fedTotal = 0
+        local tasks = {
+            function()
+                local okPush, moved = callPeriph(inputName, "pushItems", targetDepot, baseSlot, 1, 1)
+                baseMoved = (okPush and tonumber(moved)) or 0
+            end
+        }
+        if #depPlan > 0 then
+            table.insert(tasks, function()
+                for _, entry in ipairs(depPlan) do
+                    local okFeed, fed = callPeriph(inputName, "pushItems", deployerName, entry.slot, entry.qty, 1)
+                    local got = (okFeed and tonumber(fed)) or 0
+                    fedTotal = fedTotal + got
+                    if got < entry.qty then break end
+                end
+            end)
+        end
+        runParallel(tasks)
+
+        if baseMoved < 1 then
+            self.paused = true
+            self.status = "ERROR"
+            self.lastError = "Depot'a ana malzeme itilemedi: " .. tostring(targetDepot)
+            return { action = "ERROR", error = self.lastError }
+        end
+        if #depPlan > 0 and fedTotal < 1 then
+            self.paused = true
+            self.status = "ERROR"
+            self.lastError = "Deployer eline malzeme itilemedi!"
+            return { action = "ERROR", error = self.lastError }
+        end
+        if not seqStep.keepHeldItem and fedTotal > 0 and depPlanItemName then
+            self.preloadedDeployerItem = depPlanItemName
+        end
+
+        job.batchCount = 1
+        job.prevName = baseInfo.name
+        job.prevNbt = baseInfo.nbt
+        job.currentDepot = targetDepot
     end
 
     job.targetDepot = targetDepot
@@ -1489,8 +1687,9 @@ function SequencedCore:executeMoveToStation()
     job.stepStartTime = safeClock()
     self.status = "CRAFTING"
     self.lastError = nil
-    self.lastAction = string.format("%s [%d/%d | %d/%d]", rec.name, job.loop, rec.loops, job.stepIdx, #rec.sequence)
-    return { action = "MOVED", recipe = rec.name, loop = job.loop, stepIdx = job.stepIdx }
+    local batchSuffix = ((tonumber(job.batchCount) or 1) > 1) and (" x" .. tostring(job.batchCount)) or ""
+    self.lastAction = string.format("%s%s [%d/%d | %d/%d]", rec.name, batchSuffix, job.loop, rec.loops, job.stepIdx, #rec.sequence)
+    return { action = "MOVED", recipe = rec.name, loop = job.loop, stepIdx = job.stepIdx, batchCount = job.batchCount or 1 }
 end
 
 function SequencedCore:step(opts)
@@ -1510,6 +1709,9 @@ function SequencedCore:step(opts)
             return { action = "ERROR", error = self.lastError }
         end
         if totalItems == 0 then
+            if self.preloadedDeployerItem then
+                self:reclaimPreloadedDeployer(nil)
+            end
             self.status = "IDLE"
             self.lastError = nil
             return { action = "IDLE" }
@@ -1518,6 +1720,10 @@ function SequencedCore:step(opts)
         self:cacheInventoryTags(self.cfg.inputName, invSlots)
         local matched = self:matchRecipe(invCounts, opts)
         if not matched then
+            local minTot = (type(opts) == "table" and tonumber(opts.minTotalCount)) or 1
+            if minTot <= 1 and self.preloadedDeployerItem then
+                self:reclaimPreloadedDeployer(nil)
+            end
             self.status = "IDLE"
             self.lastError = nil
             return { action = "WAITING_ITEMS" }
@@ -1571,9 +1777,41 @@ function SequencedCore:step(opts)
                 job.loop = job.loop + 1
             end
             if job.loop > job.recipe.loops then
+                local finishedRec = job.recipe
                 if finishedDynSpout then self:drainSpoutFluid(finishedDynSpout) end
                 job.state = "FINISH_JOB"
-                return self:finishActiveJob()
+                local finRes = self:finishActiveJob()
+                if finRes and finRes.action == "FINISHED" and not self.paused then
+                    -- Zero-wait chaining: immediately load the next batch item on the same tick!
+                    local nCounts, nSlots, nTotal, nOk = self:getInventoryCounts(self.cfg.inputName)
+                    if nOk and nTotal > 0 then
+                        self:cacheInventoryTags(self.cfg.inputName, nSlots)
+                        local nextRec = self:matchRecipe(nCounts)
+                        if nextRec and (nextRec.result == finishedRec.result or recipeEffectiveCount(nextRec) >= 2) then
+                            local okNext = self:validateRecipeStations(nextRec)
+                            if okNext then
+                                self.activeJob = {
+                                    recipe        = nextRec,
+                                    loop          = 1,
+                                    stepIdx       = 1,
+                                    state         = "MOVE_TO_STATION",
+                                    currentDepot  = nil,
+                                    targetDepot   = nil,
+                                    prevName      = nil,
+                                    prevNbt       = nil,
+                                    stepStartTime = safeClock()
+                                }
+                                local chRes = self:executeMoveToStation()
+                                if chRes and chRes.action == "MOVED" then
+                                    finRes.chained = true
+                                end
+                            end
+                        end
+                    elseif nOk and nTotal == 0 and self.preloadedDeployerItem then
+                        self:reclaimPreloadedDeployer(nil)
+                    end
+                end
+                return finRes
             else
                 if finishedDynSpout then
                     local nextSt = job.recipe.sequence[job.stepIdx]
@@ -1778,6 +2016,14 @@ function SequencedCore:getRemainingReservedMatchers()
             if not alreadyFed and st and st.type == "deploying" and not st.keepHeldItem and st.item then
                 reserved[st.item] = (reserved[st.item] or 0) + 1
             end
+        end
+    end
+    if self.preloadedDeployerItem and #seq == 1 and seq[1].type == "deploying" and not seq[1].keepHeldItem and rec.baseIngredient then
+        local depName = self.cfg.stations and self.cfg.stations.deployer
+        local held = depName and self:readDepotItem(depName)
+        local extra = held and math.max(0, math.floor(((tonumber(held.count) or 0) - 1) / math.max(1, loops))) or 0
+        if extra > 0 then
+            reserved[rec.baseIngredient] = (reserved[rec.baseIngredient] or 0) + extra
         end
     end
     return next(reserved) ~= nil and reserved or nil

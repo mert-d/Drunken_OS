@@ -881,6 +881,54 @@ local okAll, errAll = pcall(function()
         }
         assert_eq(core:step({ minTotalCount = 2 }).action, "WAITING_ITEMS", "copper + zinc NOT stolen by 1-item copper_plate when minTotalCount=2")
         assert_eq(barrel._slots[1].count, 1, "copper_ingot untouched for BasinCore Brass Ingot mixing")
+
+        -- E) Batch Deployer pre-stacking + zero-wait chaining (16x Copper Circuit)
+        barrel._slots = {
+            [1] = { name = "create_new_age:blank_circuit", count = 16 },
+            [2] = { name = "ftbskies2aerocompanion:overcharged_copper_wire", count = 16 }
+        }
+        local craftedBefore = core.totalCrafted
+        local bStart = core:step({ minTotalCount = 2 })
+        assert_eq(bStart.action, "MOVED", "Batch Copper Circuit started")
+        assert_eq(dep._slots[1].count, 16, "All 16x overcharged_copper_wire pre-loaded into Deployer hand in ONE shot!")
+        assert_eq(dDepot._slots[1].count, 1, "1st blank_circuit placed on deployerDepot")
+        assert_true(barrel._slots[2] == nil, "Input barrel wire slot emptied into Deployer hand")
+
+        for i = 1, 16 do
+            -- Simulate Deployer consuming 1 wire from its held stack and converting Depot item
+            dep._slots[1].count = dep._slots[1].count - 1
+            if dep._slots[1].count <= 0 then dep._slots[1] = nil end
+            dDepot._slots[1] = { name = "create_new_age:copper_circuit", count = 1 }
+
+            local bTick = core:step()
+            assert_eq(bTick.action, "FINISHED", "Copper Circuit #" .. i .. " finished")
+            if i < 16 then
+                assert_eq(bTick.chained, true, "Copper Circuit #" .. i .. " zero-wait chained #" .. (i + 1) .. " on same tick!")
+                assert_eq(dDepot._slots[1].name, "create_new_age:blank_circuit", "Next blank_circuit IMMEDIATELY on deployerDepot")
+            else
+                assert_eq(core.activeJob, nil, "Batch completed cleanly after #16")
+            end
+        end
+        assert_eq(core.totalCrafted - craftedBefore, 16, "totalCrafted incremented by 16")
+        assert_eq(ae2._slots[1].count, 16, "All 16x Copper Circuit delivered to AE2")
+        assert_true(dep._slots[1] == nil, "Deployer hand empty after 16x batch")
+        ae2._slots = {}
+
+        -- F) Bulk Press Depot: 48x copper_ingot crushed into 48x copper_plate in ONE single Press hit!
+        barrel._slots = {
+            [1] = { name = "minecraft:copper_ingot", count = 32 },
+            [2] = { name = "minecraft:copper_ingot", count = 16 }
+        }
+        local pBefore = core.totalCrafted
+        local mvBulk = core:step()
+        assert_eq(mvBulk.action, "MOVED", "Bulk Copper Plate started")
+        assert_eq(mvBulk.batchCount, 48, "Merged 32 + 16 = 48x copper_ingot onto pressDepot at once")
+        assert_eq(pDepot._slots[1].count, 48, "pressDepot holds full 48x copper_ingot stack")
+        pDepot._slots[1] = { name = "ftbmaterials:copper_plate", count = 48 }
+        local finBulk = core:step()
+        assert_eq(finBulk.action, "FINISHED", "48x Copper Plate finished in 1 single Press hit")
+        assert_eq(core.totalCrafted - pBefore, 48, "totalCrafted incremented by 48")
+        assert_eq(ae2._slots[1].count, 48, "All 48x Copper Plate delivered to AE2")
     end
 end)
 
