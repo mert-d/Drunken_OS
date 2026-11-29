@@ -1418,7 +1418,8 @@ function BasinCore:tryStartJobs(reservedMatchers)
         local slotKey, cfgTblKey, proc, heat = slotForRecipe(rec)
         local targetTbl = self.cfg[cfgTblKey] or {}
         local basinName = targetTbl[heat]
-        local basinOnline = (type(basinName) == "string" and basinName ~= "" and isPeriphPresent(basinName))
+        local basinOnline = (type(basinName) == "string" and basinName ~= ""
+            and isPeriphPresent(basinName) and nameOrTypeContains(basinName, "basin"))
 
         if basinOnline then
             if self.activeJobs[slotKey] == nil then

@@ -1452,6 +1452,43 @@ function SequencedCore:finishActiveJob()
     end
 end
 
+local function isAlreadyFinalOutput(self, rec, item)
+    if type(rec) ~= "table" or type(item) ~= "table" or type(item.name) ~= "string" then
+        return false
+    end
+    local trans = tostring(rec.transitionalItem or "")
+    if trans == "" then
+        return false
+    end
+    if item.name == trans then
+        return false
+    end
+    if self:itemMatchesMatcher(item.name, rec.baseIngredient) then
+        return false
+    end
+    return true
+end
+
+local function sweepTargetDepotBeforePlace(self, targetDepot, rec)
+    local existingOnDepot = readAllDepotStacks(targetDepot, SequencedCore.readDepotItem, self)
+    if #existingOnDepot == 0 then return false end
+    local ae2Name = self.cfg.ae2Name
+    local ae2Ready = (type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name))
+    for _, st in ipairs(existingOnDepot) do
+        local isRawInput = (rec and self:itemMatchesMatcher(st.name, rec.baseIngredient))
+            or (rec and rec.transitionalItem ~= "" and st.name == rec.transitionalItem)
+        if not isRawInput and ae2Ready then
+            local mv = pushDepotStackToTarget(targetDepot, ae2Name, st.slot, st.count)
+            if mv > 0 then
+                self.totalCrafted = self.totalCrafted + mv
+            end
+        else
+            self:returnItemToInput(targetDepot, st.slot)
+        end
+    end
+    return true
+end
+
 function SequencedCore:executeMoveToStation()
     local job = self.activeJob
     local rec = job.recipe
@@ -1539,26 +1576,8 @@ function SequencedCore:executeMoveToStation()
         end
     end
 
-    if job.currentDepot == nil then
-        -- Auto-sweep any leftover item sitting on targetDepot (e.g. finished product from before a reboot)
-        local existingOnDepot = readAllDepotStacks(targetDepot, SequencedCore.readDepotItem, self)
-        if #existingOnDepot > 0 then
-            local ae2Name = self.cfg.ae2Name
-            local ae2Ready = (type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name))
-            local knownResults = {}
-            for _, r in pairs(self.recipes) do
-                if r.result then knownResults[r.result] = true end
-            end
-            for _, st in ipairs(existingOnDepot) do
-                if knownResults[st.name] and ae2Ready then
-                    local mv = pushDepotStackToTarget(targetDepot, ae2Name, st.slot, st.count)
-                    if mv > 0 then
-                        self.totalCrafted = self.totalCrafted + mv
-                    end
-                else
-                    self:returnItemToInput(targetDepot, st.slot)
-                end
-            end
+    if job.currentDepot ~= targetDepot then
+        if sweepTargetDepotBeforePlace(self, targetDepot, rec) then
             _, invSlots, invTotal, invOk = self:getInventoryCounts(inputName)
             self:cacheInventoryTags(inputName, invSlots)
         end
@@ -1573,6 +1592,13 @@ function SequencedCore:executeMoveToStation()
             self.status = "ERROR"
             self.lastError = "Ara urun kayip (" .. tostring(job.currentDepot) .. ")!"
             return { action = "ERROR", error = self.lastError }
+        end
+        -- At 256 RPM, consecutive same-station steps (e.g. Sturdy Sheet Press #1 + Press #2) can finish
+        -- turning transitionalItem into the final product before MOVE_TO_STATION runs!
+        if isAlreadyFinalOutput(self, rec, curItem) then
+            job.loop = rec.loops + 1
+            job.state = "FINISH_JOB"
+            return self:finishActiveJob()
         end
         job.prevName = curItem.name
         job.prevNbt = curItem.nbt
@@ -1829,10 +1855,14 @@ function SequencedCore:step(opts)
             local finishedDynSpout = job.usedDynamicSpout
             job.usedDynamicSpout = nil
 
-            job.stepIdx = job.stepIdx + 1
-            if job.stepIdx > #job.recipe.sequence then
-                job.stepIdx = 1
-                job.loop = job.loop + 1
+            if isAlreadyFinalOutput(self, job.recipe, item) then
+                job.loop = job.recipe.loops + 1
+            else
+                job.stepIdx = job.stepIdx + 1
+                if job.stepIdx > #job.recipe.sequence then
+                    job.stepIdx = 1
+                    job.loop = job.loop + 1
+                end
             end
             if job.loop > job.recipe.loops then
                 local finishedRec = job.recipe

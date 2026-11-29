@@ -1016,6 +1016,42 @@ local okAll, errAll = pcall(function()
         end
         assert_eq(totalCCInAe2, 41, "All 40 crafted + 1 swept = 41x Copper Circuit delivered to AE2 with ZERO loss!")
         assert_true(next(barrel._slots) == nil or (barrel._slots[20] and barrel._slots[20].count == 0), "Zero stranded ingredients left in Input Barrel!")
+        ae2._slots = {}
+        barrel._slots = {}
+
+        -- H) 256 RPM Sturdy Sheet -> Obsidian Plate double-press & leftover pressDepot sweep
+        env.itemTags["ftbmaterials:obsidian_dust"] = { ["c:dusts/obsidian"] = true }
+        core.cfg.stations.spouts = { ["minecraft:lava"] = "create:depot_2" }
+        pDepot._slots = { [1] = { name = "ftbmaterials:obsidian_plate", count = 1 } } -- stranded #1 on pressDepot!
+        barrel._slots = { [1] = { name = "ftbmaterials:obsidian_dust", count = 2 } }
+
+        -- Craft #1: Step 1 (Lava) -> Step 2 (Press hits once -> STEP_DONE, then hits AGAIN during 0.15s gap before Step 3 MOVE_TO_STATION!)
+        assert_eq(core:step().action, "MOVED", "Obsidian Plate #1 moved obsidian_dust to Lava Spout depot")
+        env.periphs["create:depot_2"]._slots[1] = { name = "create:unprocessed_obsidian_sheet", count = 1, nbt = "s1" }
+        assert_eq(core:step().action, "STEP_DONE", "Obsidian Plate #1 Step 1 (Lava) done")
+
+        -- Moving from depot_2 -> pressDepot sweeps stranded Obsidian Plate to AE2 first!
+        assert_eq(core:step().action, "MOVED", "Moved unprocessed_obsidian_sheet to pressDepot (sweeping stranded plate)")
+        assert_eq(ae2._slots[1].name, "ftbmaterials:obsidian_plate", "Stranded Obsidian Plate swept to AE2 before Step 2!")
+        assert_eq(ae2._slots[1].count, 1, "1x stranded Obsidian Plate swept")
+
+        -- Simulate Press #1 completing (STEP_DONE), and 256 RPM Press #2 ALREADY turning it into ftbmaterials:obsidian_plate before Step 3 MOVE_TO_STATION!
+        pDepot._slots[1] = { name = "create:unprocessed_obsidian_sheet", count = 1, nbt = "s2" }
+        assert_eq(core:step().action, "STEP_DONE", "Step 2 Press #1 detected")
+        pDepot._slots[1] = { name = "ftbmaterials:obsidian_plate", count = 1, nbt = nil }
+        local rEarlyMove = core:step()
+        assert_eq(rEarlyMove.action, "FINISHED", "Step 3 MOVE_TO_STATION detected item is ALREADY ftbmaterials:obsidian_plate and finished immediately!")
+        assert_eq(ae2._slots[1].count, 2, "2nd Obsidian Plate delivered to AE2 without timeout!")
+
+        -- Craft #2: Simulate BOTH Press #1 + Press #2 completing inside a single WAITING_PROCESS poll on Step 2!
+        assert_eq(core:step().action, "MOVED", "Obsidian Plate #2 moved obsidian_dust to Lava Spout depot")
+        env.periphs["create:depot_2"]._slots[1] = { name = "create:unprocessed_obsidian_sheet", count = 1, nbt = "s1" }
+        assert_eq(core:step().action, "STEP_DONE", "Obsidian Plate #2 Step 1 done")
+        assert_eq(core:step().action, "MOVED", "Obsidian Plate #2 moved to pressDepot")
+        pDepot._slots[1] = { name = "ftbmaterials:obsidian_plate", count = 1, nbt = nil }
+        local rEarlyPoll = core:step()
+        assert_eq(rEarlyPoll.action, "FINISHED", "Step 2 WAITING_PROCESS detected direct transition to ftbmaterials:obsidian_plate and finished!")
+        assert_eq(ae2._slots[1].count, 3, "All 3x Obsidian Plate delivered to AE2!")
     end
 end)
 
