@@ -315,12 +315,8 @@ return {
             name = "Restaurant Queue Manager",
             type = "server",
             main = "servers/Restaurant_Queue_Manager.lua",
-            files = {
-                "servers/Restaurant_Queue_Manager.lua",
-                "lib/db.lua",
-                "lib/theme.lua",
-                "lib/utils.lua"
-            },
+            files = { "servers/Restaurant_Queue_Manager.lua", "lib/db.lua", "lib/theme.lua", "lib/utils.lua" },
+            remote_files = { "lib/kitchen_core.lua", "data/kitchen_recipes_default.db" },
             include_shared = false
         },
 

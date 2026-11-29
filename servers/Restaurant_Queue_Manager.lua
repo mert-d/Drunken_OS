@@ -1,976 +1,1089 @@
 --[[
-    Drunken OS - Restaurant Queue Manager (v1.0)
+    Drunken OS - Restaurant Queue Manager & Automated Kitchen Server (v2.0)
     by MuhendizBey
 
-    Purpose:
-    The brain of the Restaurant Automation System. Manages order intake,
-    payment processing via Drunken Bank, recipe resolution, and task
-    dispatch to Chef and Waiter Turtles.
-
-    Architecture:
-    - Non-blocking event loop using parallel.waitForAny()
-    - File-based recipe database (recipes.json) for hot-reload
-    - Session-token based payment via Bank Server's restaurant_charge handler
-    - Crisis management with automatic refunds and alerts
+    Dual-Flow Automated Culinary Server powered by KitchenCore:
+    1) Customer Orders (Drunken Bites App / Touch Monitor Kiosk):
+       - Optional Drunken Bank payment (or Free Mode) + automatic refund on stockout
+       - Pulls ready stock or raw ingredients via AdvancedPeripherals ME Bridge
+       - Resolves recursive sub-recipes (Cutting Board + Cooking Pot + Smoker)
+       - Delivers finished meals to Customer Pickup Barrel & notifies client
+    2) Spontaneous AE2 Autocraft Orders:
+       - Watches Input Barrel/Buffer for Pattern Provider ingredients
+       - Drives Cooking Pot (Top+Side), Cutting Board (+Knife Deployer), and Smoker
+       - Pushes finished items straight back to AE2 Pattern Provider / ME Bridge
 ]]
 
---==============================================================================
--- API & Library Initialization
---==============================================================================
-
 local programDir = (shell and shell.getRunningProgram and fs.getDir(shell.getRunningProgram())) or ""
-package.path = "/?.lua;/lib/?.lua;/lib/?/init.lua;" .. (programDir ~= "" and (fs.combine(programDir, "lib/?.lua") .. ";") or "") .. package.path
-local DB = require("lib.db")
-local sharedTheme = require("lib.theme")
-local utils = require("lib.utils")
+package.path = "/?.lua;/lib/?.lua;/lib/?/init.lua;"
+    .. (programDir ~= "" and (fs.combine(programDir, "?.lua") .. ";" .. fs.combine(programDir, "lib/?.lua") .. ";") or "")
+    .. package.path
+
+local KitchenCore = require("lib.kitchen_core")
+local okTheme, sharedTheme = pcall(require, "lib.theme")
 
 --==============================================================================
--- Configuration & Constants
+-- Constants & Protocol Names
 --==============================================================================
 
-local RESTAURANT_PROTOCOL    = "Drunken_Restaurant_v1"
-local CHEF_PROTOCOL          = "Drunken_Chef_v1"
-local WAITER_PROTOCOL        = "Drunken_Waiter_v1"
-local BANK_PROTOCOL          = "DB_Bank"
-local ALERT_PROTOCOL         = "Drunken_Restaurant_Alert"
-local AUTH_INTERLINK_PROTOCOL = "Drunken_Auth_Interlink"
+local RESTAURANT_PROTOCOL = "Drunken_Restaurant_v1"
+local BANK_PROTOCOL       = "DB_Bank"
+local ALERT_PROTOCOL      = "Drunken_Restaurant_Alert"
+local LOG_FILE            = "logs/restaurant.log"
 
-local CONFIG_FILE  = "restaurant.conf"
-local RECIPES_FILE = "recipes.json"
-local LOG_FILE     = "logs/restaurant.log"
-
--- Order states
-local STATE = {
-    PENDING_PAYMENT = "PENDING_PAYMENT",
-    PAID            = "PAID",
-    COOKING         = "COOKING",
-    READY           = "READY",
-    DELIVERING      = "DELIVERING",
-    COMPLETE        = "COMPLETE",
-    CANCELLED       = "CANCELLED",
+local safeColor = (okTheme and sharedTheme and sharedTheme.safeColor) or function(_, fallback) return fallback end
+local theme = {
+    bg        = safeColor("black", colors.black),
+    text      = safeColor("white", colors.white),
+    headerBg  = safeColor("blue", colors.blue),
+    headerTxt = safeColor("white", colors.white),
+    barBg     = safeColor("gray", colors.gray),
+    barTxt    = safeColor("white", colors.white),
+    accent    = safeColor("yellow", colors.yellow),
+    ok        = safeColor("lime", colors.lime),
+    warn      = safeColor("orange", colors.orange),
+    err       = safeColor("red", colors.red),
+    muted     = safeColor("lightGray", colors.lightGray),
+    selBg     = safeColor("cyan", colors.cyan),
+    selTxt    = safeColor("black", colors.black),
 }
 
 --==============================================================================
 -- Runtime State
 --==============================================================================
 
-local config = {}          -- Loaded from restaurant.conf
-local recipes = {}         -- Loaded from recipes.json (hot-reload capable)
-local orderQueue = {}      -- Active orders: { [order_id] = order }
-local nextOrderId = 1
+local kitchen = nil
 local bankServerId = nil
-local chefBusy = false
-local waiterBusy = false
-local logHistory = {}
-local logWriteIdx = 0
-local LOG_MAX = 150
-local uiDirty = true
-local startupComplete = false
+local rednetOpen = false
+local nextOrderSeq = 1
+local activeOrders = {}   -- { [orderId] = { id, customer, client_id, total, paid, state, createdAt } }
+local orderHistory = {}   -- Ordered list of recent order IDs for display
 
---==============================================================================
--- UI & Theme
---==============================================================================
+local viewMode = "MAIN"   -- "MAIN" | "MENU" | "SETTINGS"
+local menuSel = 1
+local menuScroll = 0
+local menuFilter = ""
+local settingsSel = 1
+local settingsScroll = 0
+local cachedDisc = nil
 
-local safeColor = sharedTheme.safeColor
-local theme = {
-    bg           = safeColor("black", colors.black),
-    text         = safeColor("white", colors.white),
-    title        = safeColor("blue", colors.blue),
-    titleBg      = safeColor("blue", colors.blue),
-    titleText    = safeColor("white", colors.white),
-    prompt       = safeColor("yellow", colors.yellow),
-    statusBarBg  = safeColor("gray", colors.gray),
-    statusBarText= safeColor("white", colors.white),
-    success      = safeColor("lime", colors.lime),
-    error        = safeColor("red", colors.red),
-    orderNew     = safeColor("lime", colors.lime),
-    orderCook    = safeColor("yellow", colors.yellow),
-    orderDone    = safeColor("cyan", colors.cyan),
-}
+local kioskMonitorName = nil
+local kioskPage = 1
+local kioskHitMap = {}    -- { { y = row, action = "order"|"prev"|"next", recipeKey = ... } }
 
---==============================================================================
--- Logging
---==============================================================================
-
+local logLines = {}
 local logBuffer = {}
+local LOG_MAX = 60
 
-local function logActivity(message, isError)
-    local prefix = isError and "[ERROR] " or "[INFO] "
-    local logEntry = os.date("[%H:%M:%S] ") .. prefix .. message
+--==============================================================================
+-- Logging & Helpers
+--==============================================================================
 
-    if not startupComplete then
-        print(logEntry)
-    end
+local function padRight(s, len)
+    s = tostring(s or "")
+    if #s >= len then return s:sub(1, len) end
+    return s .. string.rep(" ", len - #s)
+end
 
-    logWriteIdx = logWriteIdx + 1
-    logHistory[logWriteIdx] = logEntry
-    if logWriteIdx > LOG_MAX then
-        local newHistory = {}
-        for i = LOG_MAX - 49, LOG_MAX do
-            table.insert(newHistory, logHistory[i])
-        end
-        logHistory = newHistory
-        logWriteIdx = #logHistory
-    end
+local function shortPeriph(name)
+    if type(name) ~= "string" or name == "" then return "(Secilmedi)" end
+    return name:gsub("^farmersdelight:", "fd:"):gsub("^minecraft:", "mc:"):gsub("^create:", "cr:"):gsub("^ae2:", "ae2:"):gsub("^extendedae:", "eae:")
+end
 
-    table.insert(logBuffer, logEntry)
-    uiDirty = true
+local function logActivity(msg, isErr)
+    local stamp = (os.date and os.date("%H:%M:%S")) or "00:00:00"
+    local line = string.format("[%s] %s%s", stamp, isErr and "HATA: " or "", tostring(msg))
+    table.insert(logLines, line)
+    if #logLines > LOG_MAX then table.remove(logLines, 1) end
+    table.insert(logBuffer, line)
 end
 
 local function flushLogs()
-    if #logBuffer == 0 then return end
-    if not fs.exists("logs") then fs.makeDir("logs") end
-    local file = fs.open(LOG_FILE, "a")
-    if file then
-        for _, entry in ipairs(logBuffer) do
-            file.writeLine(entry)
-        end
-        file.close()
+    if #logBuffer == 0 or not (fs and fs.open) then return end
+    if fs.exists and fs.makeDir and not fs.exists("logs") then pcall(fs.makeDir, "logs") end
+    local ok, f = pcall(fs.open, LOG_FILE, "a")
+    if ok and f then
+        for _, ln in ipairs(logBuffer) do pcall(f.writeLine, ln) end
+        pcall(f.close)
     end
     logBuffer = {}
 end
 
---==============================================================================
--- Data Loading
---==============================================================================
-
-local function loadConfig()
-    if not fs.exists(CONFIG_FILE) then
-        -- Generate default config
-        local defaultConfig = {
-            restaurant_name = "Drunken Bites Tavern",
-            owner_username  = "admin",
-            owner_computer_id = os.getComputerID(),
-            chef_turtle_id  = nil,
-            waiter_turtle_id = nil,
-            -- Table coordinate map: table_number -> {x, y, z}
-            tables = {
-                [1] = { x = 100, y = 65, z = 200 },
-                [2] = { x = 104, y = 65, z = 200 },
-                [3] = { x = 108, y = 65, z = 200 },
-                [4] = { x = 112, y = 65, z = 200 },
-            },
-            -- Waiter base station coords
-            waiter_base = { x = 100, y = 65, z = 195 },
-            -- Waiter pickup depot coords
-            waiter_pickup = { x = 98, y = 65, z = 195 },
-        }
-        local f = fs.open(CONFIG_FILE, "w")
-        f.write(textutils.serialize(defaultConfig))
-        f.close()
-        logActivity("Generated default restaurant.conf. Please edit and restart.")
-        return defaultConfig
+local function openBestModem()
+    if not (peripheral and rednet) then return false end
+    local chosen = nil
+    if peripheral.getNames then
+        for _, name in ipairs(peripheral.getNames()) do
+            if peripheral.hasType and peripheral.hasType(name, "modem") then
+                local okW, isW = pcall(peripheral.call, name, "isWireless")
+                if okW and isW then chosen = name; break end
+                if not chosen then chosen = name end
+            end
+        end
     end
-
-    local f = fs.open(CONFIG_FILE, "r")
-    local data = textutils.unserialize(f.readAll())
-    f.close()
-    return data or {}
-end
-
-local function loadRecipes()
-    if not fs.exists(RECIPES_FILE) then
-        -- Generate a sample recipe database
-        local sampleRecipes = {
-            -- Category: Mains
-            {
-                id = "steak_dinner",
-                name = "Grilled Steak",
-                category = "Mains",
-                price = 25,
-                ingredients = {
-                    { name = "minecraft:cooked_beef", count = 2 },
-                    { name = "minecraft:baked_potato", count = 1 },
-                },
-            },
-            {
-                id = "chicken_plate",
-                name = "Roast Chicken",
-                category = "Mains",
-                price = 18,
-                ingredients = {
-                    { name = "minecraft:cooked_chicken", count = 2 },
-                    { name = "minecraft:bread", count = 1 },
-                },
-            },
-            {
-                id = "pork_chop",
-                name = "Pork Chop Deluxe",
-                category = "Mains",
-                price = 20,
-                ingredients = {
-                    { name = "minecraft:cooked_porkchop", count = 2 },
-                    { name = "minecraft:carrot", count = 2 },
-                },
-            },
-            {
-                id = "fish_fillet",
-                name = "Cod Fillet",
-                category = "Mains",
-                price = 15,
-                ingredients = {
-                    { name = "minecraft:cooked_cod", count = 2 },
-                    { name = "minecraft:kelp", count = 1 },
-                },
-            },
-            {
-                id = "mutton_feast",
-                name = "Mutton Feast",
-                category = "Mains",
-                price = 22,
-                ingredients = {
-                    { name = "minecraft:cooked_mutton", count = 3 },
-                    { name = "minecraft:beetroot", count = 2 },
-                },
-            },
-            -- Category: Sides & Drinks
-            {
-                id = "bread_basket",
-                name = "Bread Basket",
-                category = "Sides",
-                price = 5,
-                ingredients = {
-                    { name = "minecraft:bread", count = 3 },
-                },
-            },
-            {
-                id = "golden_brew",
-                name = "Golden Brew",
-                category = "Drinks",
-                price = 30,
-                ingredients = {
-                    { name = "minecraft:golden_apple", count = 1 },
-                },
-            },
-            {
-                id = "sweet_pie",
-                name = "Pumpkin Pie",
-                category = "Desserts",
-                price = 12,
-                ingredients = {
-                    { name = "minecraft:pumpkin_pie", count = 1 },
-                },
-            },
-        }
-        DB.saveTableToFileJSON(RECIPES_FILE, sampleRecipes, logActivity)
-        logActivity("Generated sample recipes.json with 8 items.")
-        return sampleRecipes
+    if not chosen and peripheral.find then
+        local m = peripheral.find("modem")
+        if m and peripheral.getName then chosen = peripheral.getName(m) end
     end
-
-    local data = DB.loadTableFromFileJSON(RECIPES_FILE, logActivity)
-    if data and #data > 0 then
-        logActivity("Loaded " .. #data .. " recipes from recipes.json.")
-        return data
-    else
-        logActivity("WARNING: recipes.json is empty or malformed.", true)
-        return {}
+    if chosen then
+        pcall(rednet.open, chosen)
+        pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
+        rednetOpen = true
+        return true, chosen
     end
+    return false, nil
 end
-
---- Hot-reload recipes from disk without restarting the server.
-local function reloadRecipes()
-    recipes = loadRecipes()
-    logActivity("Recipes hot-reloaded. " .. #recipes .. " items on menu.")
-end
-
---==============================================================================
--- Order Management
---==============================================================================
 
 local function generateOrderId()
-    local id = string.format("ORD-%04d-%d", nextOrderId, os.epoch("utc") % 10000)
-    nextOrderId = nextOrderId + 1
+    local ep = (os.epoch and os.epoch("utc") or 0) % 10000
+    local id = string.format("ORD-%03d-%04d", nextOrderSeq, ep)
+    nextOrderSeq = nextOrderSeq + 1
     return id
 end
 
-local function getRecipeById(recipeId)
-    for _, recipe in ipairs(recipes) do
-        if recipe.id == recipeId then
-            return recipe
+--==============================================================================
+-- Bank Integration & Alerts
+--==============================================================================
+
+local function chargeCustomer(order)
+    if not rednetOpen then return false, "Rednet kapali." end
+    if not bankServerId then
+        bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
+    end
+    if not bankServerId then
+        return false, "Banka sunucusuna ulasilamiyor."
+    end
+    rednet.send(bankServerId, {
+        type             = "restaurant_charge",
+        customer         = order.customer,
+        restaurant_owner = kitchen.cfg.ownerUsername or "admin",
+        amount           = order.total,
+        order_id         = order.id,
+        session_token    = order.session_token,
+    }, BANK_PROTOCOL)
+
+    local _, resp = rednet.receive(BANK_PROTOCOL, 8)
+    if resp and resp.success then
+        return true, nil
+    end
+    return false, (resp and resp.reason) or "Banka yanit vermedi."
+end
+
+local function refundCustomer(order, reason)
+    if not rednetOpen or not order.paid or (order.total or 0) <= 0 then return false end
+    if not bankServerId then
+        bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
+    end
+    if not bankServerId then
+        logActivity("Iade basarisiz (Banka yok): " .. tostring(order.id), true)
+        return false
+    end
+    rednet.send(bankServerId, {
+        type             = "restaurant_refund",
+        customer         = order.customer,
+        restaurant_owner = kitchen.cfg.ownerUsername or "admin",
+        amount           = order.total,
+        order_id         = order.id,
+        reason           = reason or "Iptal",
+    }, BANK_PROTOCOL)
+    local _, resp = rednet.receive(BANK_PROTOCOL, 8)
+    if resp and resp.success then
+        order.paid = false
+        logActivity(string.format("Iade yapildi ($%d -> %s)", order.total, order.customer))
+        return true
+    end
+    return false
+end
+
+local function sendAlert(orderId, customer, msg)
+    if not rednetOpen then return end
+    pcall(rednet.broadcast, {
+        type       = "restaurant_alert",
+        restaurant = kitchen.cfg.restaurantName,
+        order_id   = orderId,
+        customer   = customer,
+        message    = msg,
+        timestamp  = os.epoch and os.epoch("utc") or 0,
+    }, ALERT_PROTOCOL)
+end
+
+--==============================================================================
+-- Order Callbacks & Protocol Handlers
+--==============================================================================
+
+local function notifyOrderDelivered(orderId)
+    local recOrd = activeOrders[orderId]
+    if not recOrd then return end
+    recOrd.state = "DELIVERED"
+    logActivity(string.format("Teslim edildi: %s (%s)", orderId, recOrd.customer))
+    if rednetOpen and recOrd.client_id then
+        pcall(rednet.send, recOrd.client_id, {
+            type     = "order_status",
+            order_id = orderId,
+            status   = "delivered",
+            message  = "Afiyet olsun! Siparisiniz Teslimat Ficisinda hazir!",
+        }, RESTAURANT_PROTOCOL)
+    end
+end
+
+local handlers = {}
+
+function handlers.get_menu(senderId)
+    local menu = kitchen:getMenuItems()
+    if kitchen.cfg.freeMode then
+        for _, entry in ipairs(menu) do
+            if entry.type == "item" then entry.price = 0 end
+        end
+    end
+    rednet.send(senderId, {
+        type            = "menu_response",
+        restaurant_name = kitchen.cfg.restaurantName or "Drunken Bites",
+        menu            = menu,
+        tables          = 0, -- 0 = Single Customer Pickup Barrel mode
+        free_mode       = kitchen.cfg.freeMode == true,
+    }, RESTAURANT_PROTOCOL)
+end
+
+function handlers.place_order(senderId, message)
+    if type(message.items) ~= "table" or #message.items == 0 then
+        rednet.send(senderId, { type = "order_rejected", reason = "Sepet bos." }, RESTAURANT_PROTOCOL)
+        return
+    end
+
+    local total = 0
+    for _, line in ipairs(message.items) do
+        local rec = kitchen.recipes[line.id]
+        if not rec or not rec.onMenu then
+            rednet.send(senderId, { type = "order_rejected", reason = "Menude yok: " .. tostring(line.id) }, RESTAURANT_PROTOCOL)
+            return
+        end
+        local qty = math.max(1, math.floor(tonumber(line.qty) or 1))
+        if not kitchen.cfg.freeMode then
+            total = total + (rec.price * qty)
+        end
+    end
+
+    local customer = tostring(message.user or "Misafir")
+    if total > 0 and (not message.user or not message.session_token) then
+        rednet.send(senderId, { type = "order_rejected", reason = "Banka odemesi icin oturum gerekli." }, RESTAURANT_PROTOCOL)
+        return
+    end
+
+    local orderId = generateOrderId()
+    local ordRecord = {
+        id            = orderId,
+        customer      = customer,
+        session_token = message.session_token,
+        client_id     = senderId,
+        items         = message.items,
+        total         = total,
+        paid          = false,
+        state         = "PENDING",
+        createdAt     = os.epoch and os.epoch("utc") or 0,
+    }
+
+    if total > 0 then
+        rednet.send(senderId, {
+            type     = "order_status",
+            order_id = orderId,
+            status   = "processing_payment",
+            total    = total,
+        }, RESTAURANT_PROTOCOL)
+
+        local payOk, payErr = chargeCustomer(ordRecord)
+        if not payOk then
+            logActivity(string.format("Odeme reddedildi (%s): %s", customer, tostring(payErr)), true)
+            rednet.send(senderId, {
+                type     = "order_rejected",
+                order_id = orderId,
+                reason   = payErr or "Odeme basarisiz.",
+            }, RESTAURANT_PROTOCOL)
+            return
+        end
+        ordRecord.paid = true
+    end
+
+    local okEnq, enqRes = kitchen:enqueueCustomerOrder({
+        id       = orderId,
+        customer = customer,
+        items    = message.items,
+    })
+
+    if not okEnq then
+        local reason = tostring(enqRes or "Mutfak hatasi")
+        logActivity(string.format("Siparis iptal (%s): %s", orderId, reason), true)
+        if ordRecord.paid then
+            refundCustomer(ordRecord, reason)
+        end
+        sendAlert(orderId, customer, reason)
+        rednet.send(senderId, {
+            type     = "order_rejected",
+            order_id = orderId,
+            reason   = reason,
+        }, RESTAURANT_PROTOCOL)
+        return
+    end
+
+    ordRecord.state = enqRes.state or "COOKING"
+    activeOrders[orderId] = ordRecord
+    table.insert(orderHistory, 1, orderId)
+    while #orderHistory > 12 do table.remove(orderHistory) end
+
+    logActivity(string.format("Siparis alindi: %s (%s, $%d)", orderId, customer, total))
+    rednet.send(senderId, {
+        type     = "order_accepted",
+        order_id = orderId,
+        total    = total,
+        status   = "paid",
+    }, RESTAURANT_PROTOCOL)
+
+    if ordRecord.state == "DELIVERED" then
+        notifyOrderDelivered(orderId)
+    end
+end
+
+function handlers.ping(senderId)
+    rednet.send(senderId, { type = "pong", server_name = kitchen.cfg.restaurantName }, RESTAURANT_PROTOCOL)
+end
+
+--==============================================================================
+-- External Touch-Screen Monitor Kiosk
+--==============================================================================
+
+local function findKioskMonitor()
+    if kioskMonitorName and peripheral.isPresent(kioskMonitorName) then
+        return kioskMonitorName
+    end
+    kioskMonitorName = nil
+    local disc = kitchen:discoverPeripherals()
+    if #disc.monitors > 0 then
+        kioskMonitorName = disc.monitors[1]
+        pcall(peripheral.call, kioskMonitorName, "setTextScale", 0.5)
+    end
+    return kioskMonitorName
+end
+
+local function drawKioskMonitor()
+    local monName = findKioskMonitor()
+    if not monName then return end
+    local mon = peripheral.wrap(monName)
+    if not mon then return end
+
+    local mw, mh = mon.getSize()
+    mon.setBackgroundColor(colors.black)
+    mon.setTextColor(colors.white)
+    mon.clear()
+    kioskHitMap = {}
+
+    -- Header
+    mon.setBackgroundColor(colors.blue)
+    mon.setTextColor(colors.white)
+    mon.setCursorPos(1, 1)
+    mon.write(padRight(" [*] " .. (kitchen.cfg.restaurantName or "DRUNKEN BITES KIOSK"), mw))
+
+    mon.setBackgroundColor(colors.gray)
+    mon.setCursorPos(1, 2)
+    local subHdr = kitchen.cfg.freeMode
+        and " Dokunmatik Siparis Aktif (Yemek Teslimat Ficisina Gelir)"
+        or " Drunken Bites Uygulamasindan Siparis Verin | Canli Pano"
+    mon.write(padRight(subHdr, mw))
+
+    -- Collect menu items
+    local items = {}
+    for _, e in ipairs(kitchen:getMenuItems()) do
+        if e.type == "item" then table.insert(items, e) end
+    end
+
+    local readyHeight = math.min(5, math.max(3, math.floor(mh * 0.28)))
+    local listStart = 4
+    local listEnd = mh - readyHeight - 2
+    local perPage = math.max(1, listEnd - listStart + 1)
+    local totalPages = math.max(1, math.ceil(#items / perPage))
+    if kioskPage > totalPages then kioskPage = totalPages end
+    if kioskPage < 1 then kioskPage = 1 end
+
+    mon.setBackgroundColor(colors.black)
+    mon.setTextColor(colors.yellow)
+    mon.setCursorPos(2, 3)
+    mon.write(string.format("MENU (%d/%d)", kioskPage, totalPages))
+
+    local startIdx = (kioskPage - 1) * perPage + 1
+    for row = 0, perPage - 1 do
+        local it = items[startIdx + row]
+        local y = listStart + row
+        if it and y <= listEnd then
+            mon.setCursorPos(2, y)
+            mon.setBackgroundColor(row % 2 == 0 and colors.black or colors.gray)
+            local priceTag = kitchen.cfg.freeMode and "UCRETSIZ" or ("$" .. tostring(it.price))
+            local btn = kitchen.cfg.freeMode and " [SIPARIS]" or ""
+            local maxName = math.max(8, mw - #priceTag - #btn - 5)
+            local line = string.format(" %s %s%s", padRight(it.name, maxName), priceTag, btn)
+            mon.setTextColor(colors.white)
+            mon.write(padRight(line, mw - 2))
+            if kitchen.cfg.freeMode then
+                table.insert(kioskHitMap, { y = y, action = "order", recipeKey = it.id, name = it.name })
+            end
+        end
+    end
+
+    -- Pagination Bar
+    local navY = listEnd + 1
+    mon.setBackgroundColor(colors.lightGray)
+    mon.setTextColor(colors.black)
+    mon.setCursorPos(1, navY)
+    mon.write(padRight("  [< ONCEKI SAYFA]                  [SONRAKI SAYFA >]", mw))
+    table.insert(kioskHitMap, { y = navY, xMax = math.floor(mw / 2), action = "prev" })
+    table.insert(kioskHitMap, { y = navY, xMin = math.floor(mw / 2) + 1, action = "next" })
+
+    -- Live Order Status Footer
+    local boardY = navY + 1
+    mon.setBackgroundColor(colors.black)
+    mon.setTextColor(colors.cyan)
+    mon.setCursorPos(2, boardY)
+    mon.write("CANLI SIPARIS DURUMU (Teslimat Ficisi):")
+
+    local rowY = boardY + 1
+    for _, oid in ipairs(orderHistory) do
+        if rowY > mh then break end
+        local o = activeOrders[oid]
+        if o then
+            mon.setCursorPos(2, rowY)
+            if o.state == "DELIVERED" then
+                mon.setTextColor(colors.lime)
+                mon.write(padRight(string.format("%s - %s : HAZIR! (Ficidan Aliniz)", o.id, o.customer), mw - 2))
+            else
+                mon.setTextColor(colors.yellow)
+                mon.write(padRight(string.format("%s - %s : HAZIRLANIYOR...", o.id, o.customer), mw - 2))
+            end
+            rowY = rowY + 1
+        end
+    end
+end
+
+local function handleKioskTouch(side, tx, ty)
+    if side ~= kioskMonitorName then return end
+    for _, hit in ipairs(kioskHitMap) do
+        if ty == hit.y then
+            if hit.action == "prev" and (not hit.xMax or tx <= hit.xMax) then
+                kioskPage = math.max(1, kioskPage - 1)
+                return
+            elseif hit.action == "next" and (not hit.xMin or tx >= hit.xMin) then
+                kioskPage = kioskPage + 1
+                return
+            elseif hit.action == "order" and kitchen.cfg.freeMode then
+                local oid = generateOrderId()
+                local okE, resE = kitchen:enqueueCustomerOrder({
+                    id       = oid,
+                    customer = "Kiosk",
+                    items    = { { id = hit.recipeKey, qty = 1 } }
+                })
+                if okE then
+                    activeOrders[oid] = {
+                        id        = oid,
+                        customer  = "Kiosk (" .. tostring(hit.name):sub(1, 10) .. ")",
+                        total     = 0,
+                        paid      = false,
+                        state     = resE.state or "COOKING",
+                        createdAt = os.epoch and os.epoch("utc") or 0
+                    }
+                    table.insert(orderHistory, 1, oid)
+                    while #orderHistory > 12 do table.remove(orderHistory) end
+                    logActivity("Kiosk siparisi: " .. tostring(hit.name))
+                    if resE.state == "DELIVERED" then notifyOrderDelivered(oid) end
+                else
+                    logActivity("Kiosk hatasi: " .. tostring(resE), true)
+                end
+                return
+            end
+        end
+    end
+end
+
+--==============================================================================
+-- Settings & Menu Helpers for Admin TUI
+--==============================================================================
+
+local function getFilteredRecipes()
+    local all = kitchen:getSortedRecipes()
+    local copy = {}
+    local needle = menuFilter:lower()
+    for _, r in ipairs(all) do
+        if needle == "" or r.name:lower():find(needle, 1, true) or r.category:lower():find(needle, 1, true) then
+            table.insert(copy, r)
+        end
+    end
+    table.sort(copy, function(a, b)
+        if a.category ~= b.category then return a.category < b.category end
+        return a.name < b.name
+    end)
+    return copy
+end
+
+local function cycleOption(currentVal, options, dir)
+    local list = { "" }
+    local seen = { [""] = true }
+    for _, opt in ipairs(options or {}) do
+        if type(opt) == "string" and opt ~= "" and not seen[opt] then
+            seen[opt] = true
+            table.insert(list, opt)
+        end
+    end
+    local cur = tostring(currentVal or "")
+    local curIdx = 1
+    for i, v in ipairs(list) do
+        if v == cur then curIdx = i; break end
+    end
+    local nextIdx = curIdx + (dir or 1)
+    if nextIdx > #list then nextIdx = 1 end
+    if nextIdx < 1 then nextIdx = #list end
+    return list[nextIdx]
+end
+
+local function buildSettingsRows()
+    cachedDisc = cachedDisc or kitchen:discoverPeripherals()
+    local d = cachedDisc
+    local st = kitchen.cfg.stations
+
+    local allInvs = {}
+    for _, lst in ipairs({ d.inventories, d.ae2Providers, d.depots }) do
+        for _, n in ipairs(lst) do table.insert(allInvs, n) end
+    end
+    local exportOpts = { "up", "down", "north", "south", "east", "west" }
+    for _, n in ipairs(allInvs) do table.insert(exportOpts, n) end
+
+    return {
+        { label = "Input Fici (AE2/Ara)", val = shortPeriph(kitchen.cfg.inputName),
+          cycle = function(dir) kitchen.cfg.inputName = cycleOption(kitchen.cfg.inputName, allInvs, dir) end },
+        { label = "Musteri Teslim Fici",  val = shortPeriph(kitchen.cfg.customerBarrel),
+          cycle = function(dir) kitchen.cfg.customerBarrel = cycleOption(kitchen.cfg.customerBarrel, allInvs, dir) end },
+        { label = "Kesme Toplayici Fici", val = (kitchen.cfg.collectorName and kitchen.cfg.collectorName ~= "") and shortPeriph(kitchen.cfg.collectorName) or "(Input ile Ayni)",
+          cycle = function(dir)
+              local v = cycleOption(kitchen.cfg.collectorName, allInvs, dir)
+              kitchen.cfg.collectorName = (v ~= "") and v or nil
+          end },
+        { label = "AE2 Pattern Provider", val = shortPeriph(kitchen.cfg.ae2Name),
+          cycle = function(dir)
+              local opts = {}
+              for _, x in ipairs(d.ae2Providers) do table.insert(opts, x) end
+              for _, x in ipairs(d.inventories) do table.insert(opts, x) end
+              kitchen.cfg.ae2Name = cycleOption(kitchen.cfg.ae2Name, opts, dir)
+          end },
+        { label = "ME Bridge",            val = shortPeriph(kitchen.cfg.meBridgeName),
+          cycle = function(dir)
+              local v = cycleOption(kitchen.cfg.meBridgeName, d.meBridges, dir)
+              kitchen.cfg.meBridgeName = (v ~= "") and v or nil
+          end },
+        { label = "ME Export Hedef/Yon",  val = (kitchen.cfg.meExportTarget ~= "" and shortPeriph(kitchen.cfg.meExportTarget)) or "(Input Fici)",
+          cycle = function(dir) kitchen.cfg.meExportTarget = cycleOption(kitchen.cfg.meExportTarget, exportOpts, dir) end },
+        { label = "Cooking Pot UST",      val = shortPeriph(st.potTop),
+          cycle = function(dir)
+              local v = cycleOption(st.potTop, d.cookingPots, dir)
+              st.potTop = (v ~= "") and v or nil
+          end },
+        { label = "Cooking Pot YAN",      val = shortPeriph(st.potSide),
+          cycle = function(dir)
+              local v = cycleOption(st.potSide, d.cookingPots, dir)
+              st.potSide = (v ~= "") and v or nil
+          end },
+        { label = "Cutting Board",        val = shortPeriph(st.cuttingBoard),
+          cycle = function(dir)
+              local v = cycleOption(st.cuttingBoard, d.cuttingBoards, dir)
+              st.cuttingBoard = (v ~= "") and v or nil
+          end },
+        { label = "Bicak Deployer",       val = shortPeriph(st.knifeDeployer),
+          cycle = function(dir)
+              local v = cycleOption(st.knifeDeployer, d.deployers, dir)
+              st.knifeDeployer = (v ~= "") and v or nil
+          end },
+        { label = "Create Smoke Depot",   val = shortPeriph(st.smokeDepot),
+          cycle = function(dir)
+              local v = cycleOption(st.smokeDepot, d.depots, dir)
+              st.smokeDepot = (v ~= "") and v or nil
+          end },
+        { label = "Vanilla Smoker UST",   val = shortPeriph(st.smokerTop),
+          cycle = function(dir)
+              local v = cycleOption(st.smokerTop, d.smokers, dir)
+              st.smokerTop = (v ~= "") and v or nil
+          end },
+        { label = "Vanilla Smoker ALT",   val = shortPeriph(st.smokerBottom),
+          cycle = function(dir)
+              local v = cycleOption(st.smokerBottom, d.smokers, dir)
+              st.smokerBottom = (v ~= "") and v or nil
+          end },
+        { label = "Ucretsiz Mod (Free)",  val = kitchen.cfg.freeMode and "ACIK (Bedava)" or "KAPALI (DB Bank)",
+          cycle = function() kitchen.cfg.freeMode = not kitchen.cfg.freeMode end },
+        { label = "Once ME Hazir Stok",   val = kitchen.cfg.useMeStockFirst and "EVET" or "HAYIR (Hep Pisir)",
+          cycle = function() kitchen.cfg.useMeStockFirst = not kitchen.cfg.useMeStockFirst end },
+        { label = "Restoran Adi",         val = tostring(kitchen.cfg.restaurantName or ""), editField = "restaurantName" },
+        { label = "Banka Sahibi (Owner)", val = tostring(kitchen.cfg.ownerUsername or ""),  editField = "ownerUsername" },
+    }
+end
+
+local function promptInlineText(promptLabel, curVal)
+    local w, h = term.getSize()
+    term.setBackgroundColor(colors.gray)
+    term.setTextColor(colors.yellow)
+    term.setCursorPos(1, h - 1)
+    term.write(padRight(" " .. promptLabel .. ": ", w))
+    term.setCursorPos(#promptLabel + 4, h - 1)
+    term.setTextColor(colors.white)
+    if term.setCursorBlink then term.setCursorBlink(true) end
+    local ok, val = pcall(read, nil, nil, nil, tostring(curVal or ""))
+    if term.setCursorBlink then term.setCursorBlink(false) end
+    if ok and type(val) == "string" and val ~= "" then
+        return val
+    end
+    return curVal
+end
+
+--==============================================================================
+-- Terminal UI Renderer
+--==============================================================================
+
+local function drawHeader(w, rightBadge)
+    term.setBackgroundColor(theme.headerBg)
+    term.setTextColor(theme.headerTxt)
+    term.setCursorPos(1, 1)
+    term.write(string.rep(" ", w))
+    local title = string.format("DRUNKEN BITES [%s]", kitchen.cfg.restaurantName or "Mutfak")
+    term.setCursorPos(2, 1)
+    term.write(title:sub(1, math.max(10, w - #rightBadge - 3)))
+    if rightBadge and #rightBadge > 0 and w > #rightBadge + 2 then
+        term.setCursorPos(w - #rightBadge, 1)
+        term.write(rightBadge)
+    end
+end
+
+local function drawMainView(w, h)
+    local st = kitchen:getKitchenStatus()
+    local badge = kitchen.paused and "[DURAKLAT]" or (kitchen.cfg.freeMode and "[BEDAVA]" or "[ACIK]")
+    drawHeader(w, badge)
+
+    local midX = math.floor(w * 0.54)
+    term.setBackgroundColor(theme.bg)
+
+    -- Left Column: Hardware & Active Stations
+    local function writeStationLine(y, label, okFlag, job)
+        term.setCursorPos(2, y)
+        term.setTextColor(theme.text)
+        term.write(padRight(label, 12) .. ": ")
+        if not okFlag then
+            term.setTextColor(theme.err)
+            term.write("EKSIK")
+        elseif job then
+            term.setTextColor(theme.accent)
+            local tag = (job.dest == "AE2") and "[AE2] " or "[SIP] "
+            term.write((tag .. job.recipe.name):sub(1, midX - 16))
+        else
+            term.setTextColor(theme.ok)
+            term.write("OK (Hazir)")
+        end
+    end
+
+    term.setCursorPos(2, 2)
+    term.setTextColor(theme.accent)
+    term.write("ISTASYONLAR & STOK")
+
+    writeStationLine(3, "Cooking Pot", st.potOk, kitchen.stationJobs.cooking_pot)
+    writeStationLine(4, "Cutting Brd", st.boardOk, kitchen.stationJobs.cutting_board)
+    writeStationLine(5, "Smoker",      st.smokerOk, kitchen.stationJobs.smoking)
+
+    term.setCursorPos(2, 7)
+    term.setTextColor(theme.text)
+    term.write("ME Bridge   : ")
+    term.setTextColor(st.meBridgeOk and theme.ok or theme.warn)
+    term.write(st.meBridgeOk and "OK" or "YOK")
+
+    term.setCursorPos(2, 8)
+    term.setTextColor(theme.text)
+    term.write("AE2 Provider: ")
+    term.setTextColor(st.ae2Ok and theme.ok or theme.warn)
+    term.write(st.ae2Ok and "OK" or "YOK")
+
+    term.setCursorPos(2, 9)
+    term.setTextColor(theme.text)
+    term.write("Input Fici  : ")
+    term.setTextColor(st.inputOk and theme.ok or theme.err)
+    term.write(st.inputOk and string.format("OK (%d)", st.inputCount) or "EKSIK!")
+
+    term.setCursorPos(2, 10)
+    term.setTextColor(theme.text)
+    term.write("Musteri Fici: ")
+    term.setTextColor(st.customerOk and theme.ok or theme.err)
+    term.write(st.customerOk and string.format("OK (%d)", st.customerCount) or "EKSIK!")
+
+    term.setCursorPos(2, 12)
+    term.setTextColor(theme.muted)
+    term.write(string.format("Uretim -> Sip:%d | AE2:%d | Kuyruk:%d",
+        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks))
+
+    term.setCursorPos(2, 13)
+    term.setTextColor(colors.cyan)
+    term.write(padRight("Son: " .. tostring(kitchen.lastAction or "-"), midX - 2))
+
+    if kitchen.lastError then
+        term.setCursorPos(2, h - 3)
+        term.setTextColor(theme.err)
+        term.write(padRight(">> " .. tostring(kitchen.lastError), w - 2))
+    end
+
+    -- Vertical Divider & Right Column: Orders + Logs
+    for ry = 2, h - 4 do
+        term.setCursorPos(midX, ry)
+        term.setTextColor(colors.gray)
+        term.write("|")
+    end
+
+    local rx = midX + 2
+    local rw = w - rx
+    term.setCursorPos(rx, 2)
+    term.setTextColor(theme.accent)
+    term.write("SIPARISLER & LOG")
+
+    local y = 3
+    for i = 1, math.min(5, #orderHistory) do
+        local o = activeOrders[orderHistory[i]]
+        if o and y <= 8 then
+            term.setCursorPos(rx, y)
+            term.setTextColor(o.state == "DELIVERED" and theme.ok or theme.accent)
+            local stLabel = (o.state == "DELIVERED") and "HAZIR" or "PISIYOR"
+            term.write(padRight(string.format("%s %s [%s]", o.id:sub(1, 7), o.customer:sub(1, 7), stLabel), rw))
+            y = y + 1
+        end
+    end
+
+    local logStart = math.max(y + 1, 9)
+    local maxLogs = math.max(0, (h - 4) - logStart + 1)
+    local startIdx = math.max(1, #logLines - maxLogs + 1)
+    term.setTextColor(theme.muted)
+    for i = 0, maxLogs - 1 do
+        local ln = logLines[startIdx + i]
+        if ln then
+            term.setCursorPos(rx, logStart + i)
+            term.write(padRight(ln:sub(11), rw))
+        end
+    end
+
+    -- Footer Controls
+    term.setBackgroundColor(theme.barBg)
+    term.setTextColor(theme.barTxt)
+    term.setCursorPos(1, h - 1)
+    term.write(padRight(" [P]:Duraklat [M]:Menu/Fiyat [S]:Donanim Ayari", w))
+    term.setCursorPos(1, h)
+    term.write(padRight(" [I]:Varsayilan Tarifler [X]:Temizle [Q]:Cikis", w))
+    term.setBackgroundColor(theme.bg)
+end
+
+local function drawMenuEditor(w, h)
+    local list = getFilteredRecipes()
+    drawHeader(w, string.format("[%d Tarif]", #list))
+
+    term.setBackgroundColor(colors.gray)
+    term.setTextColor(colors.yellow)
+    term.setCursorPos(1, 2)
+    local fTxt = (menuFilter ~= "") and ("Filtre: '" .. menuFilter .. "' ([F] Degistir)") or "Tumu Gosteriliyor ([F] Ara)"
+    term.write(padRight(" " .. fTxt, w))
+
+    local vis = h - 4
+    if #list == 0 then
+        menuSel = 1; menuScroll = 0
+    else
+        if menuSel > #list then menuSel = #list end
+        if menuSel < 1 then menuSel = 1 end
+        if menuSel - menuScroll > vis then menuScroll = menuSel - vis end
+        if menuSel - menuScroll < 1 then menuScroll = menuSel - 1 end
+    end
+
+    local stShort = { cooking_pot = "POT", cutting_board = "CUT", smoking = "SMK" }
+    for i = 1, vis do
+        local idx = menuScroll + i
+        local y = 2 + i
+        local r = list[idx]
+        term.setCursorPos(1, y)
+        if r then
+            if idx == menuSel then
+                term.setBackgroundColor(theme.selBg)
+                term.setTextColor(theme.selTxt)
+            else
+                term.setBackgroundColor(theme.bg)
+                term.setTextColor(r.onMenu and theme.text or theme.muted)
+            end
+            local mark = r.onMenu and "[X]" or "[ ]"
+            local stTag = stShort[r.station] or "???"
+            local priceStr = string.format("$%d", r.price)
+            local nameLen = math.max(8, w - 18)
+            local rowTxt = string.format(" %s [%s] %s %5s", mark, stTag, padRight(r.name, nameLen), priceStr)
+            term.write(padRight(rowTxt, w))
+        else
+            term.setBackgroundColor(theme.bg)
+            term.write(string.rep(" ", w))
+        end
+    end
+
+    term.setBackgroundColor(theme.barBg)
+    term.setTextColor(theme.barTxt)
+    term.setCursorPos(1, h - 1)
+    term.write(padRight(" [Space/Enter]:Menu Ac/Kapa  [+/-]:Fiyat  [F]:Ara", w))
+    term.setCursorPos(1, h)
+    term.write(padRight(" [Tab/B]:Kaydet ve Ana Ekrana Don", w))
+    term.setBackgroundColor(theme.bg)
+end
+
+local function drawSettingsView(w, h)
+    local rows = buildSettingsRows()
+    drawHeader(w, "[AYARLAR]")
+
+    local vis = h - 3
+    if settingsSel > #rows then settingsSel = #rows end
+    if settingsSel < 1 then settingsSel = 1 end
+    if settingsSel - settingsScroll > vis then settingsScroll = settingsSel - vis end
+    if settingsSel - settingsScroll < 1 then settingsScroll = settingsSel - 1 end
+
+    for i = 1, vis do
+        local idx = settingsScroll + i
+        local y = 1 + i
+        local r = rows[idx]
+        term.setCursorPos(1, y)
+        if r then
+            if idx == settingsSel then
+                term.setBackgroundColor(theme.selBg)
+                term.setTextColor(theme.selTxt)
+            else
+                term.setBackgroundColor(theme.bg)
+                term.setTextColor(theme.text)
+            end
+            local lblW = math.min(22, math.floor(w * 0.44))
+            local valW = math.max(8, w - lblW - 5)
+            term.write(padRight(string.format(" %s : %s", padRight(r.label, lblW), tostring(r.val):sub(1, valW)), w))
+        else
+            term.setBackgroundColor(theme.bg)
+            term.write(string.rep(" ", w))
+        end
+    end
+
+    term.setBackgroundColor(theme.barBg)
+    term.setTextColor(theme.barTxt)
+    term.setCursorPos(1, h - 1)
+    term.write(padRight(" [Sol/Sag/Enter]:Degistir  [R]:Donanim Yeniden Tara", w))
+    term.setCursorPos(1, h)
+    term.write(padRight(" [Tab/B]:Kaydet ve Don", w))
+    term.setBackgroundColor(theme.bg)
+end
+
+local function renderAll()
+    local w, h = term.getSize()
+    term.setBackgroundColor(theme.bg)
+    term.clear()
+    if viewMode == "MENU" then
+        drawMenuEditor(w, h)
+    elseif viewMode == "SETTINGS" then
+        drawSettingsView(w, h)
+    else
+        drawMainView(w, h)
+    end
+    drawKioskMonitor()
+end
+
+--==============================================================================
+-- Keyboard Input Handling
+--==============================================================================
+
+local function handleKey(key)
+    if viewMode == "MAIN" then
+        if key == keys.p then
+            kitchen.paused = not kitchen.paused
+            logActivity(kitchen.paused and "Mutfak duraklatildi." or "Mutfak devam ediyor.")
+        elseif key == keys.m then
+            viewMode = "MENU"
+        elseif key == keys.s then
+            cachedDisc = kitchen:discoverPeripherals()
+            viewMode = "SETTINGS"
+        elseif key == keys.i then
+            local imp, err = kitchen:importDefaultRecipes({ overwrite = false })
+            if err then
+                logActivity(err, true)
+            else
+                logActivity(tostring(imp) .. " yeni tarif ice aktarildi.")
+            end
+        elseif key == keys.x then
+            kitchen.lastError = nil
+            kitchen.stationJobs = {}
+            logActivity("Aktif istasyon kilitleri sifirlandi.")
+        elseif key == keys.q then
+            return "QUIT"
+        end
+
+    elseif viewMode == "MENU" then
+        local list = getFilteredRecipes()
+        if key == keys.up then
+            menuSel = math.max(1, menuSel - 1)
+        elseif key == keys.down then
+            menuSel = math.min(math.max(1, #list), menuSel + 1)
+        elseif key == keys.space or key == keys.enter then
+            local r = list[menuSel]
+            if r then
+                r.onMenu = not r.onMenu
+                kitchen:saveRecipes()
+            end
+        elseif key == keys.equal or key == keys.numPadAdd or key == keys.right then
+            local r = list[menuSel]
+            if r then
+                r.price = r.price + 5
+                kitchen:saveRecipes()
+            end
+        elseif key == keys.minus or key == keys.numPadSubtract or key == keys.left then
+            local r = list[menuSel]
+            if r then
+                r.price = math.max(0, r.price - 5)
+                kitchen:saveRecipes()
+            end
+        elseif key == keys.f then
+            menuFilter = promptInlineText("Tarif Ara (Bos=Tumu)", menuFilter) or ""
+            menuSel = 1; menuScroll = 0
+        elseif key == keys.tab or key == keys.b or key == keys.backspace then
+            kitchen:saveRecipes()
+            viewMode = "MAIN"
+        end
+
+    elseif viewMode == "SETTINGS" then
+        local rows = buildSettingsRows()
+        if key == keys.up then
+            settingsSel = math.max(1, settingsSel - 1)
+        elseif key == keys.down then
+            settingsSel = math.min(#rows, settingsSel + 1)
+        elseif key == keys.right or key == keys.left or key == keys.enter or key == keys.space then
+            local row = rows[settingsSel]
+            if row then
+                if row.editField and (key == keys.enter or key == keys.space) then
+                    kitchen.cfg[row.editField] = promptInlineText(row.label, kitchen.cfg[row.editField])
+                elseif row.cycle then
+                    row.cycle(key == keys.left and -1 or 1)
+                end
+                kitchen:saveConfig()
+            end
+        elseif key == keys.r then
+            cachedDisc = kitchen:discoverPeripherals()
+            logActivity(" Cevre birimleri yeniden tarandi.")
+        elseif key == keys.tab or key == keys.b then
+            kitchen:saveConfig()
+            viewMode = "MAIN"
         end
     end
     return nil
 end
 
-local function calculateOrderTotal(items)
-    local total = 0
-    for _, item in ipairs(items) do
-        local recipe = getRecipeById(item.id)
-        if recipe then
-            total = total + (recipe.price * (item.qty or 1))
-        end
-    end
-    return total
-end
-
---- Collect all ingredients needed for an order.
-local function getOrderIngredients(items)
-    local ingredients = {}
-    for _, item in ipairs(items) do
-        local recipe = getRecipeById(item.id)
-        if recipe then
-            local qty = item.qty or 1
-            for _, ing in ipairs(recipe.ingredients) do
-                -- Merge duplicate ingredients
-                local found = false
-                for _, existing in ipairs(ingredients) do
-                    if existing.name == ing.name then
-                        existing.count = existing.count + (ing.count * qty)
-                        found = true
-                        break
-                    end
-                end
-                if not found then
-                    table.insert(ingredients, {
-                        name = ing.name,
-                        count = ing.count * qty,
-                    })
-                end
-            end
-        end
-    end
-    return ingredients
-end
-
 --==============================================================================
--- Bank Integration
---==============================================================================
-
-local function chargeCustomer(order)
-    if not bankServerId then
-        bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
-    end
-    if not bankServerId then
-        return false, "Bank Server unreachable."
-    end
-
-    rednet.send(bankServerId, {
-        type = "restaurant_charge",
-        customer = order.customer,
-        restaurant_owner = config.owner_username,
-        amount = order.total,
-        order_id = order.id,
-        session_token = order.session_token,
-    }, BANK_PROTOCOL)
-
-    local _, response = rednet.receive(BANK_PROTOCOL, 10)
-    if response and response.success then
-        return true
-    else
-        return false, (response and response.reason) or "No response from Bank."
-    end
-end
-
-local function refundCustomer(order, reason)
-    if not bankServerId then
-        bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
-    end
-    if not bankServerId then
-        logActivity("CRITICAL: Cannot refund - Bank Server unreachable!", true)
-        return false
-    end
-
-    rednet.send(bankServerId, {
-        type = "restaurant_refund",
-        customer = order.customer,
-        restaurant_owner = config.owner_username,
-        amount = order.total,
-        order_id = order.id,
-        reason = reason,
-    }, BANK_PROTOCOL)
-
-    local _, response = rednet.receive(BANK_PROTOCOL, 10)
-    if response and response.success then
-        logActivity(string.format("Refunded $%d to '%s' for order %s.", response.refunded, order.customer, order.id))
-        return true
-    else
-        logActivity("CRITICAL: Refund failed for order " .. order.id, true)
-        return false
-    end
-end
-
---==============================================================================
--- Alert System
---==============================================================================
-
-local function sendAlert(order, alertMsg)
-    -- Alert restaurant owner
-    if config.owner_computer_id then
-        rednet.send(config.owner_computer_id, {
-            type = "restaurant_alert",
-            order_id = order.id,
-            customer = order.customer,
-            message = alertMsg,
-            timestamp = os.epoch("utc"),
-        }, ALERT_PROTOCOL)
-    end
-
-    -- Broadcast on alert channel for any monitoring systems
-    rednet.broadcast({
-        type = "restaurant_alert",
-        restaurant = config.restaurant_name,
-        order_id = order.id,
-        customer = order.customer,
-        message = alertMsg,
-        timestamp = os.epoch("utc"),
-    }, ALERT_PROTOCOL)
-
-    logActivity("ALERT: " .. alertMsg)
-end
-
---==============================================================================
--- Task Dispatch
---==============================================================================
-
-local function dispatchChefOrder(order)
-    if not config.chef_turtle_id then
-        logActivity("No Chef Turtle configured!", true)
-        return false
-    end
-
-    local ingredients = getOrderIngredients(order.items)
-    logActivity(string.format("Dispatching work order %s to Chef (ID: %d) with %d ingredient types.",
-        order.id, config.chef_turtle_id, #ingredients))
-
-    rednet.send(config.chef_turtle_id, {
-        type = "work_order",
-        order_id = order.id,
-        ingredients = ingredients,
-    }, CHEF_PROTOCOL)
-
-    order.state = STATE.COOKING
-    chefBusy = true
-    uiDirty = true
-    return true
-end
-
-local function dispatchWaiterOrder(order)
-    if not config.waiter_turtle_id then
-        logActivity("No Waiter Turtle configured!", true)
-        return false
-    end
-
-    local tableCoords = config.tables[order.table_num]
-    if not tableCoords then
-        logActivity("Invalid table number: " .. tostring(order.table_num), true)
-        return false
-    end
-
-    logActivity(string.format("Dispatching delivery order %s to Waiter (ID: %d) for table %d.",
-        order.id, config.waiter_turtle_id, order.table_num))
-
-    rednet.send(config.waiter_turtle_id, {
-        type = "delivery_order",
-        order_id = order.id,
-        pickup = config.waiter_pickup,
-        table_coords = tableCoords,
-        base_coords = config.waiter_base,
-    }, WAITER_PROTOCOL)
-
-    order.state = STATE.DELIVERING
-    waiterBusy = true
-    uiDirty = true
-    return true
-end
-
---==============================================================================
--- Network Message Handlers
---==============================================================================
-
-local handlers = {}
-
---- Client requests the restaurant menu.
-function handlers.get_menu(senderId, message)
-    -- Hot-reload recipes on every menu request for freshness
-    reloadRecipes()
-
-    -- Build categorized menu for the client
-    local menu = {}
-    local categories = {}
-    for _, recipe in ipairs(recipes) do
-        local cat = recipe.category or "Other"
-        if not categories[cat] then
-            categories[cat] = {}
-        end
-        table.insert(categories[cat], {
-            id = recipe.id,
-            name = recipe.name,
-            price = recipe.price,
-            category = cat,
-        })
-    end
-
-    -- Flatten to ordered list with category headers
-    local sortedCats = {}
-    for cat, _ in pairs(categories) do table.insert(sortedCats, cat) end
-    table.sort(sortedCats)
-
-    for _, cat in ipairs(sortedCats) do
-        table.insert(menu, { type = "category", name = cat })
-        for _, item in ipairs(categories[cat]) do
-            table.insert(menu, { type = "item", id = item.id, name = item.name, price = item.price })
-        end
-    end
-
-    rednet.send(senderId, {
-        type = "menu_response",
-        restaurant_name = config.restaurant_name,
-        menu = menu,
-        tables = config.tables and #config.tables or 4,
-    }, RESTAURANT_PROTOCOL)
-
-    logActivity("Sent menu to client ID " .. senderId)
-end
-
---- Client places an order.
-function handlers.place_order(senderId, message)
-    if not message.items or #message.items == 0 then
-        rednet.send(senderId, { type = "order_rejected", reason = "No items in order." }, RESTAURANT_PROTOCOL)
-        return
-    end
-    if not message.table_num then
-        rednet.send(senderId, { type = "order_rejected", reason = "No table specified." }, RESTAURANT_PROTOCOL)
-        return
-    end
-    if not message.session_token or not message.user then
-        rednet.send(senderId, { type = "order_rejected", reason = "Authentication required." }, RESTAURANT_PROTOCOL)
-        return
-    end
-
-    -- Validate all items exist in recipe DB
-    for _, item in ipairs(message.items) do
-        if not getRecipeById(item.id) then
-            rednet.send(senderId, { type = "order_rejected", reason = "Item '" .. (item.id or "?") .. "' not on menu." }, RESTAURANT_PROTOCOL)
-            return
-        end
-    end
-
-    -- Validate table number
-    local tableNum = tonumber(message.table_num)
-    if not tableNum or not config.tables[tableNum] then
-        rednet.send(senderId, { type = "order_rejected", reason = "Invalid table number." }, RESTAURANT_PROTOCOL)
-        return
-    end
-
-    local total = calculateOrderTotal(message.items)
-
-    local order = {
-        id = generateOrderId(),
-        customer = message.user,
-        session_token = message.session_token,
-        client_id = senderId,
-        items = message.items,
-        table_num = tableNum,
-        total = total,
-        state = STATE.PENDING_PAYMENT,
-        created_at = os.epoch("utc"),
-    }
-
-    logActivity(string.format("New order %s from '%s': %d items, $%d, table %d.",
-        order.id, order.customer, #order.items, order.total, order.table_num))
-
-    -- Attempt payment
-    rednet.send(senderId, { type = "order_status", order_id = order.id, status = "processing_payment", total = total }, RESTAURANT_PROTOCOL)
-
-    local paymentOk, paymentErr = chargeCustomer(order)
-
-    if paymentOk then
-        order.state = STATE.PAID
-        orderQueue[order.id] = order
-        logActivity(string.format("Payment confirmed for order %s ($%d).", order.id, order.total))
-        rednet.send(senderId, {
-            type = "order_accepted",
-            order_id = order.id,
-            total = order.total,
-            status = "paid",
-        }, RESTAURANT_PROTOCOL)
-        uiDirty = true
-    else
-        logActivity(string.format("Payment FAILED for order %s: %s", order.id, paymentErr or "Unknown"), true)
-        rednet.send(senderId, {
-            type = "order_rejected",
-            order_id = order.id,
-            reason = paymentErr or "Payment failed.",
-        }, RESTAURANT_PROTOCOL)
-    end
-end
-
---- Chef reports work completion.
-function handlers.work_complete(senderId, message)
-    if senderId ~= config.chef_turtle_id then return end
-
-    local order_id = message.order_id
-    local order = orderQueue[order_id]
-    if not order then
-        logActivity("Chef reported completion for unknown order: " .. tostring(order_id), true)
-        chefBusy = false
-        return
-    end
-
-    logActivity(string.format("Chef completed order %s. Food ready for delivery!", order_id))
-    order.state = STATE.READY
-    chefBusy = false
-    uiDirty = true
-
-    -- Notify the customer
-    rednet.send(order.client_id, {
-        type = "order_status",
-        order_id = order_id,
-        status = "ready_for_delivery",
-    }, RESTAURANT_PROTOCOL)
-end
-
---- Chef reports a missing ingredient -- trigger crisis management.
-function handlers.missing_item(senderId, message)
-    if senderId ~= config.chef_turtle_id then return end
-
-    local order_id = message.order_id
-    local missing = message.item or "unknown"
-    local order = orderQueue[order_id]
-
-    chefBusy = false
-
-    if not order then
-        logActivity("Chef reported missing item for unknown order: " .. tostring(order_id), true)
-        return
-    end
-
-    local alertMsg = string.format("STOCKOUT: '%s' missing for order %s (customer: %s). Auto-refunding.",
-        missing, order_id, order.customer)
-
-    logActivity(alertMsg, true)
-
-    -- Issue refund
-    refundCustomer(order, "Missing ingredient: " .. missing)
-
-    -- Notify customer
-    rednet.send(order.client_id, {
-        type = "order_cancelled",
-        order_id = order_id,
-        reason = "We're sorry! Ingredient '" .. missing .. "' is out of stock. A full refund has been issued.",
-    }, RESTAURANT_PROTOCOL)
-
-    -- Alert restaurant owner
-    sendAlert(order, alertMsg)
-
-    order.state = STATE.CANCELLED
-    uiDirty = true
-end
-
---- Waiter reports delivery completion.
-function handlers.delivery_complete(senderId, message)
-    if senderId ~= config.waiter_turtle_id then return end
-
-    local order_id = message.order_id
-    local order = orderQueue[order_id]
-
-    waiterBusy = false
-
-    if not order then
-        logActivity("Waiter reported delivery for unknown order: " .. tostring(order_id), true)
-        return
-    end
-
-    logActivity(string.format("Order %s delivered to table %d! Customer: %s", order_id, order.table_num, order.customer))
-    order.state = STATE.COMPLETE
-    uiDirty = true
-
-    -- Notify the customer
-    rednet.send(order.client_id, {
-        type = "order_status",
-        order_id = order_id,
-        status = "delivered",
-        message = "Your order has been delivered to table " .. order.table_num .. ". Enjoy!",
-    }, RESTAURANT_PROTOCOL)
-end
-
---- Chef or waiter pings to confirm pairing.
-function handlers.ping(senderId, message)
-    rednet.send(senderId, { type = "pong", server_name = config.restaurant_name }, RESTAURANT_PROTOCOL)
-    logActivity("Responded to ping from ID " .. senderId)
-end
-
---==============================================================================
--- Main Loops (Non-Blocking)
---==============================================================================
-
---- Network listener loop -- dispatches all incoming rednet messages.
-local function networkLoop()
-    while true do
-        local senderId, message, proto = rednet.receive()
-        if type(message) == "table" and message.type then
-            if proto == RESTAURANT_PROTOCOL then
-                local handler = handlers[message.type]
-                if handler then
-                    local ok, err = pcall(handler, senderId, message)
-                    if not ok then
-                        logActivity("Handler error (" .. message.type .. "): " .. tostring(err), true)
-                    end
-                end
-            elseif proto == CHEF_PROTOCOL then
-                local handler = handlers[message.type]
-                if handler then
-                    local ok, err = pcall(handler, senderId, message)
-                    if not ok then
-                        logActivity("Chef handler error: " .. tostring(err), true)
-                    end
-                end
-            elseif proto == WAITER_PROTOCOL then
-                local handler = handlers[message.type]
-                if handler then
-                    local ok, err = pcall(handler, senderId, message)
-                    if not ok then
-                        logActivity("Waiter handler error: " .. tostring(err), true)
-                    end
-                end
-            end
-        end
-    end
-end
-
---- Tick loop -- processes the order queue and dispatches work to idle turtles.
-local function tickLoop()
-    while true do
-        sleep(2)
-
-        -- Dispatch PAID orders to Chef if idle
-        if not chefBusy then
-            for id, order in pairs(orderQueue) do
-                if order.state == STATE.PAID then
-                    dispatchChefOrder(order)
-                    break -- One at a time
-                end
-            end
-        end
-
-        -- Dispatch READY orders to Waiter if idle
-        if not waiterBusy then
-            for id, order in pairs(orderQueue) do
-                if order.state == STATE.READY then
-                    dispatchWaiterOrder(order)
-                    break -- One at a time
-                end
-            end
-        end
-
-        -- Garbage collect completed/cancelled orders older than 5 minutes
-        local now = os.epoch("utc")
-        for id, order in pairs(orderQueue) do
-            if (order.state == STATE.COMPLETE or order.state == STATE.CANCELLED)
-                and (now - order.created_at > 300000) then
-                orderQueue[id] = nil
-            end
-        end
-
-        -- Flush logs periodically
-        flushLogs()
-    end
-end
-
---==============================================================================
--- Terminal UI
---==============================================================================
-
-local function drawUI()
-    if not uiDirty then return end
-    uiDirty = false
-
-    local w, h = term.getSize()
-    term.setBackgroundColor(theme.bg)
-    term.clear()
-
-    -- Title bar
-    term.setBackgroundColor(theme.titleBg or colors.blue)
-    term.setTextColor(theme.titleText or colors.white)
-    term.setCursorPos(1, 1)
-    term.write(string.rep(" ", w))
-    term.setCursorPos(2, 1)
-    local titleStr = "[*] " .. (config.restaurant_name or "Restaurant Server")
-    term.write(titleStr)
-
-    local rightInfo = ""
-    if os.getComputerID then
-        rightInfo = string.format("#%d [NET] ", os.getComputerID())
-    end
-    if os.time and textutils and textutils.formatTime then
-        pcall(function() rightInfo = rightInfo .. textutils.formatTime(os.time(), false) .. " " end)
-    end
-    if #rightInfo > 0 and w > #titleStr + #rightInfo + 2 then
-        term.setCursorPos(w - #rightInfo + 1, 1)
-        term.write(rightInfo)
-    end
-
-    -- Status bar
-    term.setCursorPos(1, 2)
-    term.setBackgroundColor(theme.statusBarBg)
-    term.setTextColor(theme.statusBarText)
-
-    local activeOrders = 0
-    for _, order in pairs(orderQueue) do
-        if order.state ~= STATE.COMPLETE and order.state ~= STATE.CANCELLED then
-            activeOrders = activeOrders + 1
-        end
-    end
-
-    local statusStr = string.format(" Orders: %d | Chef: %s | Waiter: %s | Menu: %d items",
-        activeOrders,
-        chefBusy and "BUSY" or "IDLE",
-        waiterBusy and "BUSY" or "IDLE",
-        #recipes)
-    term.write(statusStr .. string.rep(" ", math.max(0, w - #statusStr)))
-
-    -- Order list
-    term.setBackgroundColor(theme.bg)
-    term.setTextColor(theme.text)
-    local y = 4
-    term.setCursorPos(1, 3)
-    term.setTextColor(theme.prompt)
-    term.write(" Active Orders:")
-    term.setTextColor(theme.text)
-
-    for id, order in pairs(orderQueue) do
-        if y > h - 3 then break end
-        if order.state ~= STATE.COMPLETE and order.state ~= STATE.CANCELLED then
-            term.setCursorPos(2, y)
-            local stateColor = theme.text
-            if order.state == STATE.PAID then stateColor = theme.orderNew
-            elseif order.state == STATE.COOKING then stateColor = theme.orderCook
-            elseif order.state == STATE.DELIVERING then stateColor = theme.orderDone end
-
-            term.setTextColor(stateColor)
-            local line = string.format("%s [T%d] %s $%d (%s)",
-                order.id:sub(1, 8), order.table_num, order.customer:sub(1, 10), order.total, order.state)
-            term.write(line:sub(1, w - 2))
-            y = y + 1
-        end
-    end
-
-    -- Log area
-    term.setTextColor(theme.text)
-    local logStart = h - 4
-    if logStart > y + 1 then
-        term.setCursorPos(1, logStart - 1)
-        term.setTextColor(theme.prompt)
-        term.write(" Recent Log:")
-        term.setTextColor(colors.lightGray)
-        local logLines = math.min(4, logWriteIdx)
-        for i = 0, logLines - 1 do
-            local idx = logWriteIdx - logLines + 1 + i
-            if logHistory[idx] then
-                term.setCursorPos(2, logStart + i)
-                term.write(logHistory[idx]:sub(1, w - 2))
-            end
-        end
-    end
-
-    -- Bottom bar
-    term.setCursorPos(1, h)
-    term.setBackgroundColor(theme.statusBarBg or colors.gray)
-    term.setTextColor(theme.statusBarText or colors.white)
-    term.write(string.rep(" ", w))
-    local bottomStr = "[R] Reload Menu | [Q] Quit"
-    term.setCursorPos(2, h)
-    term.write(bottomStr)
-    term.setBackgroundColor(theme.bg)
-end
-
---- Admin input loop -- handles keyboard input for admin controls.
-local function adminLoop()
-    while true do
-        drawUI()
-        local event, key = os.pullEvent("key")
-        if key == keys.r then
-            reloadRecipes()
-            uiDirty = true
-        elseif key == keys.q then
-            flushLogs()
-            term.setBackgroundColor(colors.black)
-            term.setTextColor(colors.white)
-            term.clear()
-            term.setCursorPos(1, 1)
-            print("Restaurant Server shut down.")
-            rednet.unhost(RESTAURANT_PROTOCOL)
-            return
-        end
-    end
-end
-
---- Periodic UI refresh to keep the display alive.
-local function uiRefreshLoop()
-    while true do
-        sleep(3)
-        uiDirty = true
-    end
-end
-
---==============================================================================
--- Main Entry Point
+-- Main Event Loop
 --==============================================================================
 
 local function main()
-    term.clear()
-    term.setCursorPos(1, 1)
-    print("Drunken Bites Restaurant Server v1.0")
-    print("=====================================")
+    kitchen = KitchenCore.new({
+        onOrderDelivered = function(ord)
+            notifyOrderDelivered(ord.id)
+        end
+    })
 
-    -- Peripherals
-    local modem = peripheral.find("modem")
-    if not modem then
-        printError("FATAL: No modem attached.")
-        return
-    end
-    rednet.open(peripheral.getName(modem))
-
-    -- Load data
-    config = loadConfig()
-    recipes = loadRecipes()
-
-    -- Discover Bank Server
-    print("Locating Bank Server...")
-    for i = 1, 3 do
+    local okModem, modemName = openBestModem()
+    if okModem then
+        logActivity("Modem acildi (" .. tostring(modemName) .. ") -> " .. RESTAURANT_PROTOCOL)
         bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
-        if bankServerId then break end
-        sleep(1)
-    end
-    if bankServerId then
-        logActivity("Bank Server found at ID " .. bankServerId)
+        if bankServerId then
+            logActivity("DB Bank bulundu (#" .. tostring(bankServerId) .. ")")
+        end
     else
-        logActivity("WARNING: Bank Server not found. Payments will fail.", true)
+        logActivity("Modem yok: Sadece AE2 Autocraft / Yerel Kiosk modu.", true)
     end
 
-    -- Host the restaurant protocol
-    rednet.host(RESTAURANT_PROTOCOL, "restaurant.server")
-    logActivity("Hosting protocol: " .. RESTAURANT_PROTOCOL)
-    logActivity("Restaurant '" .. (config.restaurant_name or "?") .. "' is OPEN.")
-    logActivity("Chef Turtle ID: " .. tostring(config.chef_turtle_id or "NOT SET"))
-    logActivity("Waiter Turtle ID: " .. tostring(config.waiter_turtle_id or "NOT SET"))
+    local recipeCnt = #kitchen:getSortedRecipes()
+    logActivity(string.format("Mutfak hazir (%d tarif yuklu).", recipeCnt))
 
-    startupComplete = true
-    uiDirty = true
+    renderAll()
+    local pollInterval = tonumber(kitchen.cfg.pollRate) or 0.25
+    local pollTimer = os.startTimer(pollInterval)
+    local tickCounter = 0
 
-    -- Run all loops in parallel (non-blocking)
-    parallel.waitForAny(
-        networkLoop,
-        tickLoop,
-        adminLoop,
-        uiRefreshLoop
-    )
+    while true do
+        local ev, p1, p2, p3 = os.pullEvent()
+
+        if ev == "timer" and p1 == pollTimer then
+            local okStep, stepRes = pcall(kitchen.step, kitchen)
+            if not okStep then
+                kitchen.lastError = tostring(stepRes)
+                logActivity("Step hatasi: " .. tostring(stepRes), true)
+            elseif type(stepRes) == "table" and stepRes.finished and #stepRes.finished > 0 then
+                for _, fin in ipairs(stepRes.finished) do
+                    logActivity(string.format("[%s] %s -> %s", fin.dest, fin.recipe, fin.station))
+                end
+            end
+
+            tickCounter = tickCounter + 1
+            if tickCounter % 20 == 0 then
+                flushLogs()
+                -- Clean up old delivered orders after 5 minutes
+                local now = os.epoch and os.epoch("utc") or 0
+                for oid, o in pairs(activeOrders) do
+                    if o.state == "DELIVERED" and (now - (o.createdAt or 0)) > 300000 then
+                        activeOrders[oid] = nil
+                    end
+                end
+            end
+
+            renderAll()
+            pollTimer = os.startTimer(pollInterval)
+
+        elseif ev == "rednet_message" then
+            local senderId, message, proto = p1, p2, p3
+            if proto == RESTAURANT_PROTOCOL and type(message) == "table" and type(message.type) == "string" then
+                local fn = handlers[message.type]
+                if fn then
+                    local okH, errH = pcall(fn, senderId, message)
+                    if not okH then
+                        logActivity("Istek hatasi (" .. tostring(message.type) .. "): " .. tostring(errH), true)
+                    end
+                    renderAll()
+                end
+            end
+
+        elseif ev == "key" then
+            local res = handleKey(p1)
+            if res == "QUIT" then
+                flushLogs()
+                if rednetOpen then pcall(rednet.unhost, RESTAURANT_PROTOCOL) end
+                term.setBackgroundColor(colors.black)
+                term.setTextColor(colors.white)
+                term.clear()
+                term.setCursorPos(1, 1)
+                print("Drunken Bites Mutfak Sunucusu kapatildi.")
+                return
+            end
+            renderAll()
+
+        elseif ev == "monitor_touch" then
+            handleKioskTouch(p1, p2, p3)
+            renderAll()
+
+        elseif ev == "peripheral" or ev == "peripheral_detach" then
+            cachedDisc = kitchen:discoverPeripherals()
+            if not rednetOpen then openBestModem() end
+            renderAll()
+        end
+    end
 end
 
--- Crash-safe wrapper
 while true do
     local ok, err = pcall(main)
-    if not ok then
-        local file = fs.open("restaurant_crash.log", "a")
-        if file then
-            file.writeLine(os.date() .. " - FATAL: " .. tostring(err))
-            file.close()
-        end
-        printError("FATAL ERROR: " .. tostring(err))
-        print("Restarting in 5 seconds...")
-        sleep(5)
-        os.reboot()
-    else
-        break -- Clean exit via admin [Q]
+    if ok then
+        break
     end
+    if fs and fs.open then
+        local f = fs.open("restaurant_crash.log", "a")
+        if f then
+            f.writeLine(((os.date and os.date()) or "") .. " - FATAL: " .. tostring(err))
+            f.close()
+        end
+    end
+    printError("KRITIK HATA: " .. tostring(err))
+    print("5 saniye icinde yeniden baslatiliyor...")
+    sleep(5)
+    if os.reboot then os.reboot() else break end
 end

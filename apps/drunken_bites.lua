@@ -200,15 +200,19 @@ function bites.run(ctx)
     term.write("TOTAL: $" .. cartTotal)
     term.setTextColor(ctx.theme.text or colors.white)
 
-    local promptMsg = (w <= 30) and string.format("Table (1-%d): ", tblCount or 4) or string.format("Deliver to Table # (1-%d): ", tblCount or 4)
-    local tblNum = tonumber(ctx.readInput(promptMsg, y + 3))
-    if not tblNum or tblNum < 1 or (tblCount and tblNum > tblCount) then
-        ctx.showMessage("Invalid Table", string.format("Please enter a valid table number (1 to %d).", tblCount or 4))
-        return
+    local tblNum = 0
+    if (tblCount or 0) > 0 then
+        local promptMsg = (w <= 30) and string.format("Table (1-%d): ", tblCount) or string.format("Deliver to Table # (1-%d): ", tblCount)
+        tblNum = tonumber(ctx.readInput(promptMsg, y + 3))
+        if not tblNum or tblNum < 1 or tblNum > tblCount then
+            ctx.showMessage("Invalid Table", string.format("Please enter a valid table number (1 to %d).", tblCount))
+            return
+        end
     end
 
     ctx.drawWindow("Confirm Order?")
-    term.setCursorPos(2, 4); term.write(string.format("Total: $%d | Table: %d", cartTotal, tblNum))
+    local destLbl = (tblNum > 0) and ("Table: " .. tblNum) or "Pickup: Barrel"
+    term.setCursorPos(2, 4); term.write(string.format("Total: $%d | %s", cartTotal, destLbl))
     term.setCursorPos(2, 6); term.write("[Enter] Pay  |  [Q] Cancel")
     while true do
         local ev, p1, p2, p3 = os.pullEvent()

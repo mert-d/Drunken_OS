@@ -1,0 +1,455 @@
+--[[
+    Unit Test: Drunken Bites v2 — Dual-Flow Automated Kitchen Engine & Server
+    Verifies:
+      1. Real FTB Skies 2 kitchen DB loading (120 recipes) & Farmer's Delight implicit containers
+      2. Spontaneous AE2 Autocraft flow (Input Barrel -> Sided Cooking Pot Top+Side -> AE2 Pattern Provider)
+      3. Customer Order flow via ME Bridge + multi-step recursive sub-recipes (Beef + Dough + Tomato -> Pasta With Meatballs -> Customer Pickup Barrel) + single-knife reuse & surplus return to ME
+      4. Simultaneous Dual-Flow Isolation (Customer Beef Patty via Cutting+SmokeDepot alongside AE2 Mushroom Stew)
+      5. Syntax & manifest verification for Restaurant_Queue_Manager.lua and drunken_bites.lua
+]]
+
+package.path = "./?.lua;" .. package.path
+
+local function assert_eq(actual, expected, desc)
+    if actual ~= expected then
+        error(string.format("FAILED [%s]:\n  Expected: %s\n  Actual:   %s", desc, tostring(expected), tostring(actual)), 2)
+    end
+    print("  PASS: " .. desc)
+end
+
+local function assert_true(cond, desc)
+    if not cond then
+        error("FAILED [" .. desc .. "]: condition was false", 2)
+    end
+    print("  PASS: " .. desc)
+end
+
+print("=== Running Drunken Bites v2 Automated Kitchen Tests ===")
+
+local orig_fs = _G.fs
+local orig_textutils = _G.textutils
+local orig_peripheral = _G.peripheral
+local orig_rednet = _G.rednet
+local orig_os = _G.os
+local orig_loaded_kitchen = package.loaded["lib.kitchen_core"]
+
+local function restoreGlobals()
+    _G.fs = orig_fs
+    _G.textutils = orig_textutils
+    _G.peripheral = orig_peripheral
+    _G.rednet = orig_rednet
+    _G.os = orig_os
+    package.loaded["lib.kitchen_core"] = orig_loaded_kitchen
+end
+
+local function serializeLuaVal(val, indent)
+    indent = indent or ""
+    if type(val) == "string" then
+        return string.format("%q", val)
+    elseif type(val) == "number" or type(val) == "boolean" then
+        return tostring(val)
+    elseif type(val) == "table" then
+        local parts = {}
+        for k, v in pairs(val) do
+            local kStr = (type(k) == "number") and ("[" .. k .. "]") or ("[" .. string.format("%q", tostring(k)) .. "]")
+            table.insert(parts, indent .. "  " .. kStr .. " = " .. serializeLuaVal(v, indent .. "  "))
+        end
+        return "{\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "}"
+    end
+    return "nil"
+end
+
+local realDbRaw = nil
+do
+    local f = assert(io.open("data/kitchen_recipes_default.db", "rb"))
+    realDbRaw = f:read("*a")
+    f:close()
+end
+
+local function createKitchenEnv()
+    local state = {
+        files = {
+            ["data/kitchen_recipes_default.db"] = realDbRaw,
+            ["/data/kitchen_recipes_default.db"] = realDbRaw,
+        },
+        invs = {
+            ["minecraft:barrel_input"]    = { slots = {}, maxSlots = 27 },
+            ["minecraft:barrel_customer"] = { slots = {}, maxSlots = 27 },
+            ["ae2:pattern_provider_0"]    = { slots = {}, maxSlots = 27 },
+            ["farmersdelight:cooking_pot_top"]  = { slots = {}, maxSlots = 6 },
+            -- Sided CookingPotItemHandler: side exposes slot 8 (container in) and slot 9 (meal out)
+            ["farmersdelight:cooking_pot_side"] = { slots = {}, maxSlots = 9, sidedPot = true },
+            ["farmersdelight:cutting_board_0"]  = { slots = {}, maxSlots = 1 },
+            ["create:deployer_knife"]           = { slots = {}, maxSlots = 2 },
+            ["create:depot_smoke"]              = { slots = {}, maxSlots = 1 },
+        },
+        meStock = {},
+        clockSec = 100.0,
+        epochMs = 1700000000000,
+    }
+
+    local function insertIntoInv(invName, itemName, count, preferredSlot)
+        local inv = state.invs[invName]
+        if not inv or count <= 0 then return 0 end
+        if inv.sidedPot then
+            -- Side of Farmer's Delight Cooking Pot ONLY accepts container into slot 8!
+            local targetSlot = preferredSlot or 8
+            if targetSlot ~= 8 then return 0 end
+            local cur = inv.slots[8]
+            if not cur then
+                inv.slots[8] = { name = itemName, count = count }
+                return count
+            elseif cur.name == itemName then
+                cur.count = cur.count + count
+                return count
+            end
+            return 0
+        end
+
+        local rem = count
+        if preferredSlot and preferredSlot >= 1 and preferredSlot <= inv.maxSlots then
+            local cur = inv.slots[preferredSlot]
+            if not cur then
+                inv.slots[preferredSlot] = { name = itemName, count = rem }
+                return rem
+            elseif cur.name == itemName then
+                cur.count = cur.count + rem
+                return rem
+            end
+        end
+        for s = 1, inv.maxSlots do
+            local cur = inv.slots[s]
+            if cur and cur.name == itemName then
+                cur.count = cur.count + rem
+                return count
+            end
+        end
+        for s = 1, inv.maxSlots do
+            if not inv.slots[s] then
+                inv.slots[s] = { name = itemName, count = rem }
+                return count
+            end
+        end
+        return 0
+    end
+
+    local function transferSlots(srcName, dstName, fromSlot, limit, toSlot)
+        local src = state.invs[srcName]
+        local dst = state.invs[dstName]
+        if not src or not dst then return 0 end
+        local stack = src.slots[fromSlot]
+        if not stack or stack.count <= 0 then return 0 end
+        local ask = math.min(stack.count, limit or stack.count)
+        local moved = insertIntoInv(dstName, stack.name, ask, toSlot)
+        if moved > 0 then
+            stack.count = stack.count - moved
+            if stack.count <= 0 then src.slots[fromSlot] = nil end
+        end
+        return moved
+    end
+
+    _G.fs = {
+        exists = function(p) return state.files[p] ~= nil end,
+        getDir = function(p) return p:match("^(.*)/[^/]+$") or "" end,
+        makeDir = function() end,
+        copy = function(a, b) state.files[b] = state.files[a] end,
+        open = function(p, mode)
+            if mode == "r" then
+                local c = state.files[p]
+                if not c then return nil end
+                return { readAll = function() return c end, close = function() end }
+            elseif mode == "w" then
+                local buf = ""
+                return {
+                    write = function(s) buf = buf .. tostring(s) end,
+                    close = function() state.files[p] = buf end
+                }
+            end
+            return nil
+        end
+    }
+
+    _G.textutils = {
+        serialize = function(t) return serializeLuaVal(t) end,
+        unserialize = function(s)
+            local fn = load("return " .. s)
+            return fn and fn() or nil
+        end
+    }
+
+    _G.os = {
+        clock = function() return state.clockSec end,
+        epoch = function() return state.epochMs end,
+        getComputerID = function() return 21 end,
+    }
+
+    _G.peripheral = {
+        getNames = function()
+            local out = { "meBridge_0" }
+            for k in pairs(state.invs) do table.insert(out, k) end
+            table.sort(out)
+            return out
+        end,
+        isPresent = function(name)
+            return name == "meBridge_0" or state.invs[name] ~= nil
+        end,
+        getType = function(name)
+            if name == "meBridge_0" then return "meBridge" end
+            if state.invs[name] then return name:match("^([^_]+_%w+)") or "inventory", "inventory" end
+            return nil
+        end,
+        hasType = function(name, t)
+            if name == "meBridge_0" then return t == "meBridge" or t == "me_bridge" end
+            if state.invs[name] and t == "inventory" then return true end
+            return false
+        end,
+        call = function(name, method, ...)
+            local args = { ... }
+            if name == "meBridge_0" then
+                if method == "listItems" then
+                    local out = {}
+                    for id, cnt in pairs(state.meStock) do
+                        if cnt > 0 then table.insert(out, { name = id, amount = cnt }) end
+                    end
+                    return out
+                elseif method == "exportItemToPeripheral" or method == "exportItem" then
+                    local filter, target = args[1], args[2]
+                    local want = math.min(filter.count or 1, state.meStock[filter.name] or 0)
+                    if want <= 0 then return 0 end
+                    local dst = state.invs[target] and target or "minecraft:barrel_input"
+                    local mv = insertIntoInv(dst, filter.name, want)
+                    state.meStock[filter.name] = (state.meStock[filter.name] or 0) - mv
+                    return mv
+                elseif method == "importItemFromPeripheral" or method == "importItem" then
+                    local filter, src = args[1], args[2]
+                    local srcName = state.invs[src] and src or "minecraft:barrel_input"
+                    local inv = state.invs[srcName]
+                    if not inv then return 0 end
+                    local rem = filter.count or 1
+                    local got = 0
+                    for s = 1, inv.maxSlots do
+                        local st = inv.slots[s]
+                        if st and st.name == filter.name and rem > 0 then
+                            local take = math.min(st.count, rem)
+                            st.count = st.count - take
+                            if st.count <= 0 then inv.slots[s] = nil end
+                            rem = rem - take
+                            got = got + take
+                        end
+                    end
+                    state.meStock[filter.name] = (state.meStock[filter.name] or 0) + got
+                    return got
+                elseif method == "listCraftableItems" then
+                    return {}
+                end
+            end
+
+            local inv = state.invs[name]
+            if not inv then error("Unknown peripheral: " .. tostring(name)) end
+            if method == "list" then
+                local cp = {}
+                for s, it in pairs(inv.slots) do
+                    cp[s] = { name = it.name, count = it.count }
+                end
+                return cp
+            elseif method == "getItemDetail" then
+                local st = inv.slots[args[1]]
+                return st and { name = st.name, count = st.count, tags = {} } or nil
+            elseif method == "pushItems" then
+                return transferSlots(name, args[1], args[2], args[3], args[4])
+            elseif method == "pullItems" then
+                return transferSlots(args[1], name, args[2], args[3], args[4])
+            end
+            return nil
+        end
+    }
+
+    state.insertIntoInv = insertIntoInv
+    state.countInInv = function(invName, itemName)
+        local tot = 0
+        for _, st in pairs(state.invs[invName].slots) do
+            if st.name == itemName then tot = tot + st.count end
+        end
+        return tot
+    end
+
+    package.loaded["lib.kitchen_core"] = nil
+    local KitchenCore = require("lib.kitchen_core")
+    local kitchen = KitchenCore.new({
+        config = {
+            inputName      = "minecraft:barrel_input",
+            customerBarrel = "minecraft:barrel_customer",
+            ae2Name        = "ae2:pattern_provider_0",
+            meBridgeName   = "meBridge_0",
+            meExportTarget = "minecraft:barrel_input",
+            stations = {
+                potTop        = "farmersdelight:cooking_pot_top",
+                potSide       = "farmersdelight:cooking_pot_side",
+                cuttingBoard  = "farmersdelight:cutting_board_0",
+                knifeDeployer = "create:deployer_knife",
+                smokeDepot    = "create:depot_smoke",
+            }
+        }
+    })
+    return state, kitchen
+end
+
+local okAll, errAll = pcall(function()
+    -- 1. Database & Implicit Container Checks + Syntax Verification
+    do
+        local _, kitchen = createKitchenEnv()
+        local sorted = kitchen:getSortedRecipes()
+        assert_true(#sorted >= 100, "Loaded >= 100 culinary recipes from FTB Skies 2 DB (got " .. #sorted .. ")")
+        assert_eq(kitchen.recipes["farmersdelight:apple_cider"].container, "minecraft:glass_bottle", "Apple Cider uses implicit glass_bottle")
+        assert_eq(kitchen.recipes["farmersdelight:beef_stew"].container, "minecraft:bowl", "Beef Stew uses implicit bowl")
+        assert_eq(kitchen.recipes["farmersdelight:minced_beef"].station, "cutting_board", "Minced Beef is cutting_board")
+        assert_eq(kitchen.recipes["farmersdelight:beef_patty"].station, "smoking", "Beef Patty is smoking")
+
+        local srvChunk, srvErr = loadfile("servers/Restaurant_Queue_Manager.lua")
+        assert_true(srvChunk ~= nil, "Restaurant_Queue_Manager.lua compiles cleanly: " .. tostring(srvErr))
+        local appChunk, appErr = loadfile("apps/drunken_bites.lua")
+        assert_true(appChunk ~= nil, "apps/drunken_bites.lua compiles cleanly: " .. tostring(appErr))
+    end
+
+    -- 2. Spontaneous AE2 Autocraft Flow (Cooking Pot -> AE2 Pattern Provider)
+    do
+        local env, kitchen = createKitchenEnv()
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:carrot", 1)
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:potato", 1)
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:beef", 1)
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:bowl", 1)
+
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cooking_pot ~= nil, "Cooking Pot job started for AE2 Beef Stew")
+        assert_eq(kitchen.stationJobs.cooking_pot.dest, "AE2", "Job destination is AE2")
+        assert_eq(env.countInInv("farmersdelight:cooking_pot_side", "minecraft:bowl"), 1, "Bowl inserted into potSide slot 8")
+
+        -- Simulate Farmer's Delight Cooking Pot finishing meal into slot 9
+        env.invs["farmersdelight:cooking_pot_top"].slots = {}
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "farmersdelight:beef_stew", count = 1 }
+
+        kitchen:step()
+        assert_eq(env.countInInv("ae2:pattern_provider_0", "farmersdelight:beef_stew"), 1, "Finished Beef Stew pushed to AE2 Pattern Provider")
+        assert_eq(env.countInInv("minecraft:barrel_customer", "farmersdelight:beef_stew"), 0, "Customer barrel untouched during AE2 Autocraft")
+        assert_eq(kitchen.totalAutocraftDishes, 1, "totalAutocraftDishes incremented")
+    end
+
+    -- 3. Customer Order with ME Bridge + Recursive Sub-Recipes + Single Knife Reuse
+    do
+        local env, kitchen = createKitchenEnv()
+        local deliveredOrderId = nil
+        kitchen.onOrderDelivered = function(ord) deliveredOrderId = ord.id end
+
+        -- ME only has raw ingredients and ONE single knife!
+        env.meStock = {
+            ["minecraft:beef"]              = 1,
+            ["farmersdelight:wheat_dough"]  = 1,
+            ["farmersdelight:tomato"]       = 2,
+            ["minecraft:bowl"]              = 2,
+            ["farmersdelight:iron_knife"]   = 1,
+        }
+
+        local okEnq, ordOrErr = kitchen:enqueueCustomerOrder({
+            id       = "ORD-PASTA-1",
+            customer = "MuhendizBey",
+            items    = { { id = "farmersdelight:pasta_with_meatballs", qty = 1 } }
+        })
+        assert_true(okEnq, "Recursive Pasta With Meatballs order planned & accepted: " .. tostring(ordOrErr))
+
+        -- Tick 1: starts cutting_board (raw_pasta) AND cooking_pot (tomato_sauce) in parallel!
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cutting_board ~= nil, "Cutting Board started sub-recipe #1")
+        assert_true(kitchen.stationJobs.cooking_pot ~= nil, "Cooking Pot started Tomato Sauce in parallel")
+        assert_eq(env.countInInv("create:deployer_knife", "farmersdelight:iron_knife"), 1, "Single Iron Knife loaded into Knife Deployer")
+
+        -- Finish first cut on Cutting Board (drops into input barrel via magnet) & Tomato Sauce in Pot
+        local firstCutRec = kitchen.stationJobs.cutting_board.recipe
+        env.invs["farmersdelight:cutting_board_0"].slots = {}
+        env.insertIntoInv("minecraft:barrel_input", firstCutRec.result, firstCutRec.resultCount)
+
+        env.invs["farmersdelight:cooking_pot_top"].slots = {}
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "farmersdelight:tomato_sauce", count = 1 }
+
+        -- Tick 2: collects first cut + Tomato Sauce, immediately dispatches second cut!
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cutting_board ~= nil, "Cutting Board started sub-recipe #2")
+        local secondCutRec = kitchen.stationJobs.cutting_board.recipe
+        env.invs["farmersdelight:cutting_board_0"].slots = {}
+        env.insertIntoInv("minecraft:barrel_input", secondCutRec.result, secondCutRec.resultCount)
+
+        -- Tick 3: collects second cut, dispatches final Pasta With Meatballs in Cooking Pot!
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cooking_pot ~= nil, "Cooking Pot started final Pasta With Meatballs")
+        assert_eq(kitchen.stationJobs.cooking_pot.recipe.result, "farmersdelight:pasta_with_meatballs", "Final recipe is Pasta With Meatballs")
+
+        -- Simulate Cooking Pot finishing Pasta With Meatballs + leaving empty bowl remainder from Tomato Sauce in potTop slot 1
+        env.invs["farmersdelight:cooking_pot_top"].slots = { [1] = { name = "minecraft:bowl", count = 1 } }
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "farmersdelight:pasta_with_meatballs", count = 1 }
+
+        -- Tick 4: delivers Pasta With Meatballs to Customer Barrel & returns surplus minced_beef + empty bowl to ME!
+        kitchen:step()
+        assert_eq(deliveredOrderId, "ORD-PASTA-1", "onOrderDelivered fired for ORD-PASTA-1")
+        assert_eq(env.countInInv("minecraft:barrel_customer", "farmersdelight:pasta_with_meatballs"), 1, "Pasta With Meatballs delivered to Customer Barrel")
+        assert_eq(env.countInInv("ae2:pattern_provider_0", "farmersdelight:pasta_with_meatballs"), 0, "AE2 Provider did NOT receive customer meal")
+        assert_eq(env.meStock["farmersdelight:minced_beef"], 1, "Surplus 1x Minced Beef returned cleanly to ME Bridge")
+        assert_eq(env.meStock["minecraft:bowl"], 1, "Empty craft-remainder bowl returned cleanly to ME Bridge")
+        assert_true(kitchen.stationJobs.smoking == nil, "Surplus Minced Beef did NOT trigger unwanted Beef Patty autocraft")
+    end
+
+    -- 4. Simultaneous Dual-Flow Isolation (Customer Beef Patty + AE2 Mushroom Stew)
+    do
+        local env, kitchen = createKitchenEnv()
+        env.meStock = {
+            ["minecraft:beef"]            = 1,
+            ["farmersdelight:iron_knife"] = 1,
+        }
+        -- Customer orders 1x Beef Patty (Beef -> Minced Beef -> Smoke Depot -> Customer Barrel)
+        local okC = kitchen:enqueueCustomerOrder({
+            id = "ORD-PATTY-1", customer = "Mert", items = { { id = "farmersdelight:beef_patty", qty = 1 } }
+        })
+        assert_true(okC, "Customer Beef Patty order accepted")
+
+        -- At the exact same moment, AE2 Pattern Provider drops Mushroom Stew ingredients into input barrel!
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:brown_mushroom", 1)
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:red_mushroom", 1)
+        env.insertIntoInv("minecraft:barrel_input", "minecraft:bowl", 1)
+
+        -- Tick 1: Customer Cutting Board (Minced Beef) AND AE2 Cooking Pot (Mushroom Stew) start simultaneously!
+        kitchen:step()
+        assert_eq(kitchen.stationJobs.cutting_board.dest, "INTERNAL", "Cutting Board running INTERNAL sub-task for Customer")
+        assert_eq(kitchen.stationJobs.cooking_pot.dest, "AE2", "Cooking Pot running Mushroom Stew for AE2")
+
+        -- Complete Cutting Board + Cooking Pot
+        env.invs["farmersdelight:cutting_board_0"].slots = {}
+        env.insertIntoInv("minecraft:barrel_input", "farmersdelight:minced_beef", 2)
+        env.invs["farmersdelight:cooking_pot_top"].slots = {}
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "minecraft:mushroom_stew", count = 1 }
+
+        -- Tick 2: Mushroom Stew routes to AE2 Provider; Minced Beef moves to Smoke Depot for Customer!
+        kitchen:step()
+        assert_eq(env.countInInv("ae2:pattern_provider_0", "minecraft:mushroom_stew"), 1, "AE2 Mushroom Stew routed to AE2 Provider")
+        assert_true(kitchen.stationJobs.smoking ~= nil, "Smoke Depot started Beef Patty for Customer")
+        assert_eq(kitchen.stationJobs.smoking.dest, "CUSTOMER", "Smoke Depot destination is CUSTOMER")
+
+        -- Complete Smoke Depot cooking Minced Beef -> Beef Patty
+        env.invs["create:depot_smoke"].slots[1] = { name = "farmersdelight:beef_patty", count = 1 }
+        kitchen:step()
+
+        assert_eq(env.countInInv("minecraft:barrel_customer", "farmersdelight:beef_patty"), 1, "Customer Beef Patty routed to Customer Barrel")
+        assert_eq(env.countInInv("minecraft:barrel_customer", "minecraft:mushroom_stew"), 0, "No AE2 items leaked into Customer Barrel")
+        assert_eq(env.countInInv("ae2:pattern_provider_0", "farmersdelight:beef_patty"), 0, "No Customer items leaked into AE2 Provider")
+    end
+end)
+
+restoreGlobals()
+
+if not okAll then
+    error(errAll, 0)
+end
+
+print("=== All Drunken Bites v2 Kitchen Tests Passed! ===")
+return true
