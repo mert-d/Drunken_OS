@@ -423,6 +423,7 @@ function BasinCore.new(opts)
 
     self.paused = false
     self.status = "IDLE"
+    self.lastQueuedReservations = nil
     self.activeJobs = {}
     self.warnings = {}
     self.totalCrafted = 0
@@ -588,10 +589,22 @@ end
 local function countFluidReqTypes(rec)
     local n, mb = 0, 0
     for _, amt in pairs(rec.fluidIngredients or {}) do
-        n = n + 1
-        mb = mb + (tonumber(amt) or 0)
+        if (tonumber(amt) or 0) > 0 then
+            n = n + 1
+            mb = mb + (tonumber(amt) or 0)
+        end
     end
     return n, mb
+end
+
+local function countDistinctSolidTypes(rec)
+    local n = 0
+    for _, qty in pairs(rec.ingredients or {}) do
+        if (tonumber(qty) or 0) > 0 then
+            n = n + 1
+        end
+    end
+    return n
 end
 
 function BasinCore:getSortedRecipes()
@@ -607,15 +620,19 @@ function BasinCore:getSortedRecipes()
         table.insert(list, rec)
     end
     table.sort(list, function(a, b)
+        local fa, mba = countFluidReqTypes(a)
+        local fb, mbb = countFluidReqTypes(b)
+        local da = countDistinctSolidTypes(a) + fa
+        local db = countDistinctSolidTypes(b) + fb
+        if da ~= db then return da > db end
         local ca = tonumber(a.totalCount) or 0
         local cb = tonumber(b.totalCount) or 0
         if ca ~= cb then return ca > cb end
-        local fa, mba = countFluidReqTypes(a)
-        local fb, mbb = countFluidReqTypes(b)
         if fa ~= fb then return fa > fb end
         if mba ~= mbb then return mba > mbb end
-        local ac = tostring(a.result or ""):find("^create:") ~= nil
-        local bc = tostring(b.result or ""):find("^create:") ~= nil
+        local sa, sb = tostring(a.result or ""), tostring(b.result or "")
+        local ac = sa:find("^create:") ~= nil or sa:find("^ftbmaterials:") ~= nil or sa:find("^create_new_age:") ~= nil
+        local bc = sb:find("^create:") ~= nil or sb:find("^ftbmaterials:") ~= nil or sb:find("^create_new_age:") ~= nil
         if ac ~= bc then return ac end
         return tostring(a.name or "") < tostring(b.name or "")
     end)
@@ -1356,9 +1373,14 @@ local function applyReservedMatchers(self, invPool, reservedMatchers)
     end
 end
 
+function BasinCore:getQueuedReservedItems()
+    return self.lastQueuedReservations
+end
+
 function BasinCore:tryStartJobs(reservedMatchers)
     local started = {}
     local missingWarnings = {}
+    self.lastQueuedReservations = nil
 
     local inputName = self.cfg.inputName
     local invCounts, invSlots, invTotal, invOk = self:getInventoryCounts(inputName)
@@ -1387,14 +1409,19 @@ function BasinCore:tryStartJobs(reservedMatchers)
     for fk, fv in pairs(tankFluids) do fluidPool[fk] = fv end
 
     local sortedRecipes = self:getSortedRecipes()
+    local queuedRes = {}
 
-    -- Pass 1: Launch recipes whose target Mixer Basin or Press Basin IS calibrated & online
+    -- Pass 1: Launch recipes whose target Mixer Basin or Press Basin IS calibrated & online,
+    -- AND reserve any additional queued sets waiting for a busy Basin so lower-specificity
+    -- Basins (e.g. Quartz Enriched Iron) or 1-item Press Depots (e.g. Iron Plate) never steal them!
     for _, rec in ipairs(sortedRecipes) do
         local slotKey, cfgTblKey, proc, heat = slotForRecipe(rec)
-        if self.activeJobs[slotKey] == nil then
-            local targetTbl = self.cfg[cfgTblKey] or {}
-            local basinName = targetTbl[heat]
-            if type(basinName) == "string" and basinName ~= "" and isPeriphPresent(basinName) then
+        local targetTbl = self.cfg[cfgTblKey] or {}
+        local basinName = targetTbl[heat]
+        local basinOnline = (type(basinName) == "string" and basinName ~= "" and isPeriphPresent(basinName))
+
+        if basinOnline then
+            if self.activeJobs[slotKey] == nil then
                 local itemPlan, fluidPlan = matchPlanAgainstPools(self, rec, invPool, fluidPool)
                 if itemPlan and fluidPlan then
                     local _, existingSlots, existingTotal = self:getInventoryCounts(basinName)
@@ -1471,7 +1498,34 @@ function BasinCore:tryStartJobs(reservedMatchers)
                     end
                 end
             end
+
+            -- Reserve any remaining complete sets waiting for this online Basin while it is busy
+            if self.activeJobs[slotKey] ~= nil then
+                while true do
+                    local qItems, qFluids = matchPlanAgainstPools(self, rec, invPool, fluidPool)
+                    if not qItems or not qFluids then break end
+                    local progressed = false
+                    for _, qi in ipairs(qItems) do
+                        if qi.count > 0 then
+                            invPool[qi.itemName] = math.max(0, (invPool[qi.itemName] or 0) - qi.count)
+                            queuedRes[qi.itemName] = (queuedRes[qi.itemName] or 0) + qi.count
+                            progressed = true
+                        end
+                    end
+                    for _, qf in ipairs(qFluids) do
+                        if qf.amount > 0 then
+                            fluidPool[qf.fluidName] = math.max(0, (fluidPool[qf.fluidName] or 0) - qf.amount)
+                            progressed = true
+                        end
+                    end
+                    if not progressed then break end
+                end
+            end
         end
+    end
+
+    if next(queuedRes) ~= nil then
+        self.lastQueuedReservations = queuedRes
     end
 
     -- Pass 2: Check remaining unconsumed ingredients for recipes missing a calibrated Basin

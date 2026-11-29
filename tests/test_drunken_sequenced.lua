@@ -929,6 +929,93 @@ local okAll, errAll = pcall(function()
         assert_eq(finBulk.action, "FINISHED", "48x Copper Plate finished in 1 single Press hit")
         assert_eq(core.totalCrafted - pBefore, 48, "totalCrafted incremented by 48")
         assert_eq(ae2._slots[1].count, 48, "All 48x Copper Plate delivered to AE2")
+        ae2._slots = {}
+
+        -- G) Live Computer #14 Reproduction: 10x Blank Circuit + 40x Copper Circuit with busy Basins & leftover Depot item
+        package.loaded["lib.basin_core"] = nil
+        local BasinCore = require("lib.basin_core")
+        local fBasin = assert(io.open("data/basin_recipes_default.db", "r"), "data/basin_recipes_default.db exists")
+        env.files["/data/basin_recipes_default.db"] = fBasin:read("*a")
+        fBasin:close()
+
+        env.makeInventory("create:basin_none", { "create:basin", "inventory" }, {})
+        env.makeInventory("create:basin_superpress", { "create:basin", "inventory" }, {})
+        env.itemTags["minecraft:stone"]       = { ["c:stones"] = true }
+        env.itemTags["minecraft:redstone"]    = { ["c:dusts/redstone"] = true }
+        env.itemTags["minecraft:iron_ingot"]  = { ["c:ingots/iron"] = true }
+        env.itemTags["minecraft:quartz"]      = { ["c:gems/quartz"] = true }
+
+        core.cfg.basins = { none = "create:basin_none" }
+        core.cfg.pressBasins = { superheated = "create:basin_superpress" }
+        local basinCore = BasinCore.new({
+            sharedConfig = core.cfg,
+            tagCache = core.tagCache,
+            autoLoad = true
+        })
+
+        -- Leftover finished copper_circuit on deployerDepot (post-reboot recovery test!)
+        dDepot._slots = { [1] = { name = "create_new_age:copper_circuit", count = 1 } }
+        pDepot._slots = {}
+        dep._slots = {}
+        barrel._slots = {
+            [1] = { name = "minecraft:stone", count = 10 },
+            [2] = { name = "minecraft:redstone", count = 10 },
+            [3] = { name = "minecraft:iron_ingot", count = 10 },
+            [4] = { name = "minecraft:quartz", count = 10 },
+            [5] = { name = "ftbskies2aerocompanion:overcharged_copper_wire", count = 40 }
+        }
+
+        local basinNone = env.periphs["create:basin_none"]
+        local basinSuper = env.periphs["create:basin_superpress"]
+
+        for tick = 1, 80 do
+            -- Exact stepCombinedEngines order from clients/Drunken_Crafter.lua
+            if core.activeJob then
+                core:step({ reservedItems = basinCore:getQueuedReservedItems() })
+                basinCore:step({ reservedMatchers = core:getRemainingReservedMatchers() })
+            else
+                local r = core:step({ minTotalCount = 2 })
+                basinCore:step({ reservedMatchers = core:getRemainingReservedMatchers() })
+                if not core.activeJob and r.action == "WAITING_ITEMS" then
+                    core:step({ reservedItems = basinCore:getQueuedReservedItems() })
+                end
+            end
+
+            -- Assert ZERO cannibalization into Quartz Enriched Iron (basin_none) or Iron Plate (pDepot)!
+            assert_true(next(basinNone._slots) == nil, "Tick " .. tick .. ": Normal Mixer Basin did NOT steal iron+quartz for Quartz Enriched Iron!")
+            assert_true(pDepot._slots[1] == nil, "Tick " .. tick .. ": Press Depot did NOT steal iron_ingot for Iron Plate!")
+
+            -- Simulate Superheated Press Basin finishing every 3 ticks (so it stays BUSY for 2 ticks each batch!)
+            if tick % 3 == 0 and basinCore.activeJobs["press_superheated"] then
+                basinSuper._slots = { [10] = { name = "create_new_age:blank_circuit", count = 4 } }
+                -- In AE2 crafting chain, Blank Circuit goes to AE2 and AE2 feeds it back for Copper Circuit:
+                basinCore:step({ reservedMatchers = core:getRemainingReservedMatchers() })
+                for s, it in pairs(ae2._slots) do
+                    if it.name == "create_new_age:blank_circuit" then
+                        -- Move blank_circuit from AE2 into barrel (simulating AE2 sub-craft feeding parent Copper Circuit!)
+                        barrel._slots[20] = barrel._slots[20] or { name = "create_new_age:blank_circuit", count = 0 }
+                        barrel._slots[20].count = barrel._slots[20].count + it.count
+                        ae2._slots[s] = nil
+                    end
+                end
+            end
+
+            -- Simulate Deployer striking whenever blank_circuit is on dDepot and wire is in dep
+            if dDepot._slots[1] and dDepot._slots[1].name == "create_new_age:blank_circuit" and dep._slots[1] then
+                dep._slots[1].count = dep._slots[1].count - 1
+                if dep._slots[1].count <= 0 then dep._slots[1] = nil end
+                dDepot._slots[1] = { name = "create_new_age:copper_circuit", count = 1 }
+            end
+        end
+
+        local totalCCInAe2 = 0
+        for _, it in pairs(ae2._slots) do
+            if it.name == "create_new_age:copper_circuit" then
+                totalCCInAe2 = totalCCInAe2 + it.count
+            end
+        end
+        assert_eq(totalCCInAe2, 41, "All 40 crafted + 1 swept = 41x Copper Circuit delivered to AE2 with ZERO loss!")
+        assert_true(next(barrel._slots) == nil or (barrel._slots[20] and barrel._slots[20].count == 0), "Zero stranded ingredients left in Input Barrel!")
     end
 end)
 

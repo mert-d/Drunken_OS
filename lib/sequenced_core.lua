@@ -933,9 +933,11 @@ end
 function SequencedCore:matchRecipe(invCounts, opts)
     if type(invCounts) ~= "table" then return nil end
     local minTotal = (type(opts) == "table" and tonumber(opts.minTotalCount)) or 1
+    local reservedItems = (type(opts) == "table" and type(opts.reservedItems) == "table") and opts.reservedItems or nil
     local invItemNames = {}
     for itemName, cnt in pairs(invCounts) do
-        if (tonumber(cnt) or 0) > 0 then table.insert(invItemNames, itemName) end
+        local remCnt = (tonumber(cnt) or 0) - (reservedItems and (tonumber(reservedItems[itemName]) or 0) or 0)
+        if remCnt > 0 then table.insert(invItemNames, itemName) end
     end
     table.sort(invItemNames)
 
@@ -953,7 +955,7 @@ function SequencedCore:matchRecipe(invCounts, opts)
         if recipeEffectiveCount(rec) >= minTotal then
             local pool = {}
             for _, itemName in ipairs(invItemNames) do
-                pool[itemName] = tonumber(invCounts[itemName]) or 0
+                pool[itemName] = math.max(0, (tonumber(invCounts[itemName]) or 0) - (reservedItems and (tonumber(reservedItems[itemName]) or 0) or 0))
             end
 
             -- Account for batch items already pre-loaded in Deployer hand for 1-step deploying recipes
@@ -1504,6 +1506,31 @@ function SequencedCore:executeMoveToStation()
         end
     end
 
+    if job.currentDepot == nil then
+        -- Auto-sweep any leftover item sitting on targetDepot (e.g. finished product from before a reboot)
+        local existingOnDepot = readAllDepotStacks(targetDepot, SequencedCore.readDepotItem, self)
+        if #existingOnDepot > 0 then
+            local ae2Name = self.cfg.ae2Name
+            local ae2Ready = (type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name))
+            local knownResults = {}
+            for _, r in pairs(self.recipes) do
+                if r.result then knownResults[r.result] = true end
+            end
+            for _, st in ipairs(existingOnDepot) do
+                if knownResults[st.name] and ae2Ready then
+                    local mv = pushDepotStackToTarget(targetDepot, ae2Name, st.slot, st.count)
+                    if mv > 0 then
+                        self.totalCrafted = self.totalCrafted + mv
+                    end
+                else
+                    self:returnItemToInput(targetDepot, st.slot)
+                end
+            end
+            _, invSlots, invTotal, invOk = self:getInventoryCounts(inputName)
+            self:cacheInventoryTags(inputName, invSlots)
+        end
+    end
+
     local isBulkPress = (job.currentDepot == nil and rec.loops == 1 and #rec.sequence == 1 and seqStep.type == "pressing")
 
     if job.currentDepot ~= nil then
@@ -1786,7 +1813,8 @@ function SequencedCore:step(opts)
                     local nCounts, nSlots, nTotal, nOk = self:getInventoryCounts(self.cfg.inputName)
                     if nOk and nTotal > 0 then
                         self:cacheInventoryTags(self.cfg.inputName, nSlots)
-                        local nextRec = self:matchRecipe(nCounts)
+                        local chainOpts = (type(opts) == "table" and opts.reservedItems) and { reservedItems = opts.reservedItems } or nil
+                        local nextRec = self:matchRecipe(nCounts, chainOpts)
                         if nextRec and (nextRec.result == finishedRec.result or recipeEffectiveCount(nextRec) >= 2) then
                             local okNext = self:validateRecipeStations(nextRec)
                             if okNext then

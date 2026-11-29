@@ -1822,7 +1822,8 @@ local function runSequenced(context)
     local function stepCombinedEngines(applyToast)
         local hasBasins = basinCore and basinCore:hasAnyConfiguredBasin()
         if core.activeJob or not hasBasins then
-            local res = core:step()
+            local curBasinRes = basinCore and basinCore:getQueuedReservedItems() or nil
+            local res = core:step({ reservedItems = curBasinRes })
             if applyToast and res then
                 if res.action == "FINISHED" then
                     setToast("Tamamlandi: " .. tostring(res.recipe))
@@ -1845,7 +1846,8 @@ local function runSequenced(context)
         cachedStat = core.lastStationStatus or core:getStationStatus()
         stepBasinCoRunner()
         if not core.activeJob and res and res.action == "WAITING_ITEMS" then
-            res = core:step()
+            local basinRes = basinCore and basinCore:getQueuedReservedItems() or nil
+            res = core:step({ reservedItems = basinRes })
             cachedStat = core.lastStationStatus or core:getStationStatus()
         end
         if applyToast and res then
