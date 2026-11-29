@@ -70,6 +70,9 @@ local cachedDisc = nil
 local kioskMonitorName = nil
 local kioskPage = 1
 local kioskHitMap = {}    -- { { y = row, action = "order"|"prev"|"next", recipeKey = ... } }
+local screenBuf = nil
+local lastScreenSig = nil
+local lastKioskSig = nil
 
 local logLines = {}
 local logBuffer = {}
@@ -363,13 +366,33 @@ local function findKioskMonitor()
     return kioskMonitorName
 end
 
-local function drawKioskMonitor()
+local function drawKioskMonitor(force)
     local monName = findKioskMonitor()
     if not monName then return end
     local mon = peripheral.wrap(monName)
     if not mon then return end
 
     local mw, mh = mon.getSize()
+    local items = {}
+    for _, e in ipairs(kitchen:getMenuItems()) do
+        if e.type == "item" then table.insert(items, e) end
+    end
+
+    local orderStates = {}
+    for i = 1, math.min(5, #orderHistory) do
+        local o = activeOrders[orderHistory[i]]
+        if o then table.insert(orderStates, o.id .. ":" .. tostring(o.state)) end
+    end
+    local kioskSig = table.concat({
+        monName, tostring(mw), tostring(mh), tostring(kioskPage),
+        tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
+        tostring(#items), table.concat(orderStates, ",")
+    }, "|")
+    if not force and kioskSig == lastKioskSig then
+        return
+    end
+    lastKioskSig = kioskSig
+
     mon.setBackgroundColor(colors.black)
     mon.setTextColor(colors.white)
     mon.clear()
@@ -387,12 +410,6 @@ local function drawKioskMonitor()
         and " Dokunmatik Siparis Aktif (Yemek Teslimat Ficisina Gelir)"
         or " Drunken Bites Uygulamasindan Siparis Verin | Canli Pano"
     mon.write(padRight(subHdr, mw))
-
-    -- Collect menu items
-    local items = {}
-    for _, e in ipairs(kitchen:getMenuItems()) do
-        if e.type == "item" then table.insert(items, e) end
-    end
 
     local readyHeight = math.min(5, math.max(3, math.floor(mh * 0.28)))
     local listStart = 4
@@ -654,106 +671,114 @@ local function drawHeader(w, rightBadge)
     end
 end
 
-local function drawMainView(w, h)
-    local st = kitchen:getKitchenStatus()
+local function drawMainView(w, h, st)
+    st = st or kitchen:getKitchenStatus()
     local badge = kitchen.paused and "[DURAKLAT]" or (kitchen.cfg.freeMode and "[BEDAVA]" or "[ACIK]")
     drawHeader(w, badge)
 
-    local midX = math.floor(w * 0.54)
+    local midX = math.floor(w * 0.52)
+    local leftW = midX - 2
     term.setBackgroundColor(theme.bg)
 
     -- Left Column: Hardware & Active Stations
     local function writeStationLine(y, label, okFlag, job)
         term.setCursorPos(2, y)
         term.setTextColor(theme.text)
-        term.write(padRight(label, 12) .. ": ")
+        term.write(padRight(label, 7) .. ": ")
+        local valW = math.max(6, leftW - 9)
         if not okFlag then
             term.setTextColor(theme.err)
-            term.write("EKSIK")
+            term.write(padRight("EKSIK", valW))
         elseif job then
             term.setTextColor(theme.accent)
             local tag = (job.dest == "AE2") and "[AE2] " or "[SIP] "
-            term.write((tag .. job.recipe.name):sub(1, midX - 16))
+            term.write(padRight(tag .. job.recipe.name, valW))
         else
             term.setTextColor(theme.ok)
-            term.write("OK (Hazir)")
+            term.write(padRight("OK (Hazir)", valW))
         end
     end
 
     term.setCursorPos(2, 2)
     term.setTextColor(theme.accent)
-    term.write("ISTASYONLAR & STOK")
+    term.write(padRight("ISTASYONLAR", leftW))
 
-    writeStationLine(3, "Cooking Pot", st.potOk, kitchen.stationJobs.cooking_pot)
-    writeStationLine(4, "Cutting Brd", st.boardOk, kitchen.stationJobs.cutting_board)
-    writeStationLine(5, "Smoker",      st.smokerOk, kitchen.stationJobs.smoking)
+    writeStationLine(3, "Pot",    st.potOk,    kitchen.stationJobs.cooking_pot)
+    writeStationLine(4, "Board",  st.boardOk,  kitchen.stationJobs.cutting_board)
+    writeStationLine(5, "Smoker", st.smokerOk, kitchen.stationJobs.smoking)
 
     term.setCursorPos(2, 7)
-    term.setTextColor(theme.text)
-    term.write("ME Bridge   : ")
-    term.setTextColor(st.meBridgeOk and theme.ok or theme.warn)
-    term.write(st.meBridgeOk and "OK" or "YOK")
+    term.setTextColor(theme.accent)
+    term.write(padRight("BAGLANTILAR", leftW))
 
     term.setCursorPos(2, 8)
-    term.setTextColor(theme.text)
-    term.write("AE2 Provider: ")
-    term.setTextColor(st.ae2Ok and theme.ok or theme.warn)
-    term.write(st.ae2Ok and "OK" or "YOK")
+    term.setTextColor(theme.text); term.write("ME:")
+    term.setTextColor(st.meBridgeOk and theme.ok or theme.warn); term.write(st.meBridgeOk and "OK " or "YOK")
+    term.setTextColor(theme.text); term.write(" | AE2:")
+    term.setTextColor(st.ae2Ok and theme.ok or theme.warn); term.write(st.ae2Ok and "OK" or "YOK")
 
     term.setCursorPos(2, 9)
-    term.setTextColor(theme.text)
-    term.write("Input Fici  : ")
+    term.setTextColor(theme.text); term.write("Input  : ")
     term.setTextColor(st.inputOk and theme.ok or theme.err)
     term.write(st.inputOk and string.format("OK (%d)", st.inputCount) or "EKSIK!")
 
     term.setCursorPos(2, 10)
-    term.setTextColor(theme.text)
-    term.write("Musteri Fici: ")
+    term.setTextColor(theme.text); term.write("Musteri: ")
     term.setTextColor(st.customerOk and theme.ok or theme.err)
     term.write(st.customerOk and string.format("OK (%d)", st.customerCount) or "EKSIK!")
 
     term.setCursorPos(2, 12)
-    term.setTextColor(theme.muted)
-    term.write(string.format("Uretim -> Sip:%d | AE2:%d | Kuyruk:%d",
-        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks))
+    term.setTextColor(theme.accent)
+    term.write(padRight("URETIM & DURUM", leftW))
 
     term.setCursorPos(2, 13)
+    term.setTextColor(theme.muted)
+    term.write(padRight(string.format("Sip:%d | AE2:%d | Kyr:%d",
+        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks), leftW))
+
+    term.setCursorPos(2, 14)
     term.setTextColor(colors.cyan)
-    term.write(padRight("Son: " .. tostring(kitchen.lastAction or "-"), midX - 2))
+    term.write(padRight("Son: " .. tostring(kitchen.lastAction or "-"), leftW))
 
-    if kitchen.lastError then
-        term.setCursorPos(2, h - 3)
-        term.setTextColor(theme.err)
-        term.write(padRight(">> " .. tostring(kitchen.lastError), w - 2))
-    end
-
-    -- Vertical Divider & Right Column: Orders + Logs
-    for ry = 2, h - 4 do
+    -- Vertical Divider
+    local bodyBottom = h - 3
+    for ry = 2, bodyBottom do
         term.setCursorPos(midX, ry)
         term.setTextColor(colors.gray)
         term.write("|")
     end
 
+    -- Right Column: Orders + Recent Logs
     local rx = midX + 2
-    local rw = w - rx
+    local rw = math.max(8, w - rx)
     term.setCursorPos(rx, 2)
     term.setTextColor(theme.accent)
-    term.write("SIPARISLER & LOG")
+    term.write(padRight("AKTIF SIPARISLER", rw))
 
-    local y = 3
-    for i = 1, math.min(5, #orderHistory) do
+    local shownOrders = 0
+    for i = 1, math.min(4, #orderHistory) do
         local o = activeOrders[orderHistory[i]]
-        if o and y <= 8 then
-            term.setCursorPos(rx, y)
+        if o then
+            shownOrders = shownOrders + 1
+            term.setCursorPos(rx, 2 + shownOrders)
             term.setTextColor(o.state == "DELIVERED" and theme.ok or theme.accent)
-            local stLabel = (o.state == "DELIVERED") and "HAZIR" or "PISIYOR"
-            term.write(padRight(string.format("%s %s [%s]", o.id:sub(1, 7), o.customer:sub(1, 7), stLabel), rw))
-            y = y + 1
+            local stLabel = (o.state == "DELIVERED") and "HAZIR" or "PIS"
+            term.write(padRight(string.format("%s %s [%s]", o.id:sub(5, 7), o.customer:sub(1, 8), stLabel), rw))
         end
     end
+    if shownOrders == 0 then
+        term.setCursorPos(rx, 3)
+        term.setTextColor(theme.muted)
+        term.write(padRight("(Aktif siparis yok)", rw))
+    end
 
-    local logStart = math.max(y + 1, 9)
-    local maxLogs = math.max(0, (h - 4) - logStart + 1)
+    local logHdrY = 8
+    term.setCursorPos(rx, logHdrY)
+    term.setTextColor(theme.accent)
+    term.write(padRight("SON KAYITLAR", rw))
+
+    local logStart = logHdrY + 1
+    local maxLogs = math.max(0, bodyBottom - logStart + 1)
     local startIdx = math.max(1, #logLines - maxLogs + 1)
     term.setTextColor(theme.muted)
     for i = 0, maxLogs - 1 do
@@ -762,6 +787,16 @@ local function drawMainView(w, h)
             term.setCursorPos(rx, logStart + i)
             term.write(padRight(ln:sub(11), rw))
         end
+    end
+
+    -- Status / Error Separator Line
+    term.setCursorPos(1, h - 2)
+    if kitchen.lastError then
+        term.setTextColor(theme.err)
+        term.write(padRight(" >> " .. tostring(kitchen.lastError), w))
+    else
+        term.setTextColor(colors.gray)
+        term.write(string.rep("-", w))
     end
 
     -- Footer Controls
@@ -870,18 +905,81 @@ local function drawSettingsView(w, h)
     term.setBackgroundColor(theme.bg)
 end
 
-local function renderAll()
-    local w, h = term.getSize()
-    term.setBackgroundColor(theme.bg)
-    term.clear()
+local function jobSig(job)
+    if not job then return "-" end
+    return tostring(job.dest) .. ":" .. tostring(job.recipe and job.recipe.name or "?")
+end
+
+local function buildRenderSignature(st, w, h)
+    local topOrd = orderHistory[1] and activeOrders[orderHistory[1]]
+    local topOrdSig = topOrd and (topOrd.id .. ":" .. tostring(topOrd.state)) or "-"
+    local base = {
+        w, h, viewMode,
+        tostring(kitchen.paused), tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
+        tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk),
+        tostring(st.meBridgeOk), tostring(st.ae2Ok),
+        tostring(st.inputOk), tostring(st.inputCount),
+        tostring(st.customerOk), tostring(st.customerCount),
+        tostring(st.queuedTasks),
+        jobSig(kitchen.stationJobs.cooking_pot),
+        jobSig(kitchen.stationJobs.cutting_board),
+        jobSig(kitchen.stationJobs.smoking),
+        tostring(kitchen.totalCustomerDishes), tostring(kitchen.totalAutocraftDishes),
+        tostring(kitchen.lastAction), tostring(kitchen.lastError),
+        tostring(#logLines), tostring(logLines[#logLines] or ""),
+        tostring(#orderHistory), topOrdSig
+    }
     if viewMode == "MENU" then
-        drawMenuEditor(w, h)
+        table.insert(base, tostring(menuSel))
+        table.insert(base, tostring(menuScroll))
+        table.insert(base, tostring(menuFilter))
     elseif viewMode == "SETTINGS" then
-        drawSettingsView(w, h)
-    else
-        drawMainView(w, h)
+        table.insert(base, tostring(settingsSel))
+        table.insert(base, tostring(settingsScroll))
     end
-    drawKioskMonitor()
+    return table.concat(base, "|")
+end
+
+local function renderAll(force)
+    local w, h = term.getSize()
+    local st = kitchen:getKitchenStatus()
+    local sig = buildRenderSignature(st, w, h)
+
+    if force or sig ~= lastScreenSig then
+        lastScreenSig = sig
+        local useBuf = (window and window.create and term.current)
+        if useBuf then
+            local bw, bh = screenBuf and screenBuf.getSize and screenBuf.getSize()
+            if not screenBuf or bw ~= w or bh ~= h then
+                screenBuf = window.create(term.current(), 1, 1, w, h, false)
+            end
+            screenBuf.setVisible(false)
+            local prev = term.redirect(screenBuf)
+            term.setBackgroundColor(theme.bg)
+            term.clear()
+            if viewMode == "MENU" then
+                drawMenuEditor(w, h)
+            elseif viewMode == "SETTINGS" then
+                drawSettingsView(w, h)
+            else
+                drawMainView(w, h, st)
+            end
+            term.redirect(prev)
+            screenBuf.setVisible(true)
+        else
+            term.setBackgroundColor(theme.bg)
+            term.clear()
+            if viewMode == "MENU" then
+                drawMenuEditor(w, h)
+            elseif viewMode == "SETTINGS" then
+                drawSettingsView(w, h)
+            else
+                drawMainView(w, h, st)
+            end
+        end
+    end
+
+    drawKioskMonitor(force)
 end
 
 --==============================================================================
@@ -997,7 +1095,7 @@ local function main()
     local recipeCnt = #kitchen:getSortedRecipes()
     logActivity(string.format("Mutfak hazir (%d tarif yuklu).", recipeCnt))
 
-    renderAll()
+    renderAll(true)
     local pollInterval = tonumber(kitchen.cfg.pollRate) or 0.25
     local pollTimer = os.startTimer(pollInterval)
     local tickCounter = 0
@@ -1028,7 +1126,7 @@ local function main()
                 end
             end
 
-            renderAll()
+            renderAll(false)
             pollTimer = os.startTimer(pollInterval)
 
         elseif ev == "rednet_message" then
@@ -1040,7 +1138,7 @@ local function main()
                     if not okH then
                         logActivity("Istek hatasi (" .. tostring(message.type) .. "): " .. tostring(errH), true)
                     end
-                    renderAll()
+                    renderAll(true)
                 end
             end
 
@@ -1056,16 +1154,16 @@ local function main()
                 print("Drunken Bites Mutfak Sunucusu kapatildi.")
                 return
             end
-            renderAll()
+            renderAll(true)
 
         elseif ev == "monitor_touch" then
             handleKioskTouch(p1, p2, p3)
-            renderAll()
+            renderAll(true)
 
         elseif ev == "peripheral" or ev == "peripheral_detach" then
             cachedDisc = kitchen:discoverPeripherals()
             if not rednetOpen then openBestModem() end
-            renderAll()
+            renderAll(true)
         end
     end
 end
