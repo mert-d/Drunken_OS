@@ -689,8 +689,8 @@ function BasinCore:discoverPeripherals()
                     table.insert(res.fluidTanks, name)
                 end
 
-                local isInv = hasPeriphType(name, "inventory")
-                if not isInv and not isTank then
+                local isInv = hasPeriphType(name, "inventory") or nameOrTypeContains(name, "ingredient_buffer")
+                if not isInv and not nameOrTypeContains(name, "tank") then
                     local okL = callPeriph(name, "list")
                     local okS = callPeriph(name, "size")
                     isInv = (okL or okS) == true
