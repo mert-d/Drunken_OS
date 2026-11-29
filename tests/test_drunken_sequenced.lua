@@ -654,6 +654,142 @@ local okAll, errAll = pcall(function()
         assert_true(allListed["data/crafter_recipes_default.db"], "Manifest lists data/crafter_recipes_default.db")
         assert_true(allListed["data/sequenced_recipes_default.db"], "Manifest lists data/sequenced_recipes_default.db")
     end
+
+    -- 6. test_auto_spout_fluid_read_and_dynamic_single_spout
+    do
+        print("[6] test_auto_spout_fluid_read_and_dynamic_single_spout")
+        local env = createSeqEnv()
+
+        local function makeFluidPeriph(name, ptype, initFluids)
+            local fp = { _fluids = {} }
+            for fk, fv in pairs(initFluids or {}) do fp._fluids[fk] = fv end
+            function fp.tanks()
+                local out = {}
+                for fn, fa in pairs(fp._fluids) do
+                    if fa > 0 then table.insert(out, { name = fn, amount = fa }) end
+                end
+                table.sort(out, function(a, b) return a.name < b.name end)
+                return out
+            end
+            function fp.pushFluid(targetName, limit, fluidName)
+                local tgt = env.periphs[targetName]
+                if not tgt or not tgt._fluids then return 0 end
+                local fn = fluidName
+                if not fn then
+                    for k, v in pairs(fp._fluids) do if v > 0 then fn = k; break end end
+                end
+                if not fn then return 0 end
+                local avail = fp._fluids[fn] or 0
+                if avail <= 0 then return 0 end
+                local move = math.min(avail, limit or avail)
+                fp._fluids[fn] = avail - move
+                if fp._fluids[fn] <= 0 then fp._fluids[fn] = nil end
+                tgt._fluids[fn] = (tgt._fluids[fn] or 0) + move
+                return move
+            end
+            function fp.pullFluid(fromName, limit, fluidName)
+                local src = env.periphs[fromName]
+                if not src or not src.pushFluid then return 0 end
+                return src.pushFluid(name, limit, fluidName)
+            end
+            env.periphs[name] = fp
+            env.types[name] = { ptype, "fluid_storage" }
+            return fp
+        end
+
+        local spout0 = makeFluidPeriph("create:spout_0", "create:spout", { ["minecraft:lava"] = 1000 })
+        local tank0 = makeFluidPeriph("create:fluid_tank_0", "create:fluid_tank", {
+            ["minecraft:water"] = 1000,
+            ["minecraft:lava"] = 1000
+        })
+
+        package.loaded["lib.sequenced_core"] = nil
+        local SequencedCore = require("lib.sequenced_core")
+        local core = SequencedCore.new({
+            autoLoad = false,
+            autoImportDefault = false,
+            config = {
+                nodeId = "SEQ-SPOUT",
+                inputName = "sophisticatedstorage:barrel_0",
+                inputTankName = "create:fluid_tank_0",
+                ae2Name = "extendedae:ex_pattern_provider_0",
+                stations = {
+                    pressDepot = "create:depot_1",
+                    spoutLinks = { ["create:spout_0"] = "create:depot_2" }
+                }
+            }
+        })
+
+        -- Part A: Direct readSpoutFluid & live spoutLinks routing (zero manual fluid typing!)
+        local disc = core:discoverPeripherals()
+        assert_eq(disc.spouts[1], "create:spout_0", "discoverPeripherals finds create:spout_0")
+        local scanned = core:scanNetworkSpouts(disc.spouts)
+        assert_eq(scanned[1].fluid, "minecraft:lava", "scanNetworkSpouts reads minecraft:lava from create:spout_0.tanks()")
+        assert_eq(scanned[1].amount, 1000, "scanNetworkSpouts reads 1000 mB")
+
+        local dLava = core:getDepotForStep({ type = "filling", fluid = "minecraft:lava", amount = 500 })
+        assert_eq(dLava, "create:depot_2", "Live spoutLinks routes lava to create:depot_2")
+
+        -- Swap pipe fluid inside create:spout_0 to water without recalibrating -> live-reads water!
+        spout0._fluids = { ["minecraft:water"] = 1000 }
+        local dWater = core:getDepotForStep({ type = "filling", fluid = "minecraft:water", amount = 500 })
+        assert_eq(dWater, "create:depot_2", "Live spoutLinks dynamically adapts when Spout fluid changes to water")
+
+        -- Part B: Single Dynamic Spout handling BOTH water (500 mB) AND lava (500 mB) in one recipe!
+        spout0._fluids = { ["minecraft:milk"] = 250 } -- Leftover unrelated fluid to test auto-drain!
+        core.cfg.stations.spoutLinks = {}
+        core.cfg.stations.dynamicSpout = "create:spout_0"
+        core.cfg.stations.dynamicSpoutDepot = "create:depot_2"
+
+        core.recipes = {
+            dual_fluid_plate = {
+                name = "Hardened Obsidian Plate",
+                result = "nep:hardened_obsidian_plate",
+                baseIngredient = "create:powdered_obsidian",
+                transitionalItem = "nep:incomplete_hardened_obsidian_plate",
+                loops = 1,
+                totalCount = 1,
+                ingredients = { ["create:powdered_obsidian"] = 1 },
+                sequence = {
+                    { type = "filling", fluid = "minecraft:water", amount = 500 },
+                    { type = "filling", fluid = "minecraft:lava",  amount = 500 },
+                    { type = "pressing" }
+                }
+            }
+        }
+
+        env.periphs["sophisticatedstorage:barrel_0"]._slots[1] = { name = "create:powdered_obsidian", count = 1 }
+
+        -- Step 1: Dynamic Spout drains leftover milk -> pushes 500 mB water -> moves item to depot_2
+        local s1 = core:step()
+        assert_eq(s1.action, "MOVED", "Step 1 moved obsidian to dynamicSpoutDepot")
+        assert_eq(tank0._fluids["minecraft:milk"], 250, "Leftover milk drained from Dynamic Spout back to Input Tank")
+        assert_eq(spout0._fluids["minecraft:water"], 500, "500 mB water pushed into Dynamic Spout")
+        assert_eq(tank0._fluids["minecraft:water"], 500, "500 mB water deducted from Input Tank")
+
+        -- Simulate Spout pouring 500 mB water (plus leave 50 mB extra to test post-step drain!)
+        spout0._fluids["minecraft:water"] = 50
+        env.periphs["create:depot_2"]._slots[1] = { name = "nep:incomplete_hardened_obsidian_plate", count = 1, nbt = "step1" }
+        assert_eq(core:step().action, "STEP_DONE", "Step 1 (Water Filling) completed")
+        assert_true(spout0._fluids["minecraft:water"] == nil, "Leftover water auto-drained before Lava step")
+
+        -- Step 2: Dynamic Spout pushes 500 mB lava into the SAME Spout while item stays on depot_2
+        local s2 = core:step()
+        assert_eq(s2.action, "MOVED", "Step 2 prepared Lava on Dynamic Spout")
+        assert_eq(spout0._fluids["minecraft:lava"], 500, "500 mB lava pushed into Dynamic Spout")
+        assert_eq(tank0._fluids["minecraft:lava"], 500, "500 mB lava deducted from Input Tank")
+
+        spout0._fluids = {}
+        env.periphs["create:depot_2"]._slots[1] = { name = "nep:incomplete_hardened_obsidian_plate", count = 1, nbt = "step2" }
+        assert_eq(core:step().action, "STEP_DONE", "Step 2 (Lava Filling) completed")
+
+        -- Step 3: Move to pressDepot -> finish -> return to AE2
+        assert_eq(core:step().action, "MOVED", "Step 3 moved item to pressDepot")
+        env.periphs["create:depot_1"]._slots[1] = { name = "nep:hardened_obsidian_plate", count = 1 }
+        local fin = core:step()
+        assert_eq(fin.action, "FINISHED", "Dual-fluid single Dynamic Spout recipe finished!")
+        assert_eq(env.periphs["extendedae:ex_pattern_provider_0"]._slots[1].name, "nep:hardened_obsidian_plate", "Finished plate returned to AE2")
+    end
 end)
 
 restoreGlobals()

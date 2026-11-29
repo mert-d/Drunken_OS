@@ -1129,13 +1129,14 @@ local function runSequenced(context)
     local running = true
     local switchResult = nil
 
-    -- Calibration state:
-    -- "DEPLOYER_DEPOT" -> "PRESS_DEPOT" -> "SAW_DEPOT" -> "SPOUT_FLUID" <-> "SPOUT_DEPOT"
-    -- -> "BASIN_NONE" -> "BASIN_HEATED" -> "BASIN_SUPERHEATED"
+    -- Calibration state
     local calStage = "DEPLOYER_DEPOT"
     local calWasPaused = false
     local calDepots = {}
     local calBasins = {}
+    local calSpoutEntries = {}
+    local calSpoutIdx = 1
+    local calForceDynamic = false
     local calBaseline = {}
     local calBasinBaseline = {}
     local calFluidInput = ""
@@ -1198,10 +1199,12 @@ local function runSequenced(context)
             { key = "inputTankName", label = "Input Tank",     kind = "periph", listKey = "fluidTanks", optional = true },
             { key = "ae2Name",       label = "AE2 Provider",   kind = "periph", listKey = "ae2Providers" },
             { key = "trashName",     label = "Hurda Fici",     kind = "periph", listKey = "inventories", optional = true },
-            { key = "deployer",      label = "Deployer",       kind = "periph", listKey = "deployers",   station = true },
-            { key = "deployerDepot", label = "Deployer Depot", kind = "periph", listKey = "depots",      station = true },
-            { key = "pressDepot",    label = "Press Depot",    kind = "periph", listKey = "depots",      station = true },
-            { key = "sawDepot",      label = "Saw Depot",      kind = "periph", listKey = "depots",      station = true, optional = true },
+            { key = "deployer",          label = "Deployer",       kind = "periph", listKey = "deployers",   station = true },
+            { key = "deployerDepot",     label = "Deployer Depot", kind = "periph", listKey = "depots",      station = true },
+            { key = "pressDepot",        label = "Press Depot",    kind = "periph", listKey = "depots",      station = true },
+            { key = "sawDepot",          label = "Saw Depot",      kind = "periph", listKey = "depots",      station = true, optional = true },
+            { key = "dynamicSpout",      label = "Dinamik Spout",  kind = "periph", listKey = "spouts",      station = true, optional = true },
+            { key = "dynamicSpoutDepot", label = "Dinamik SptDpt", kind = "periph", listKey = "depots",      station = true, optional = true },
             { key = "none",          label = "Basin Normal",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
             { key = "heated",        label = "Basin Heated",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
             { key = "superheated",   label = "Basin Super",    kind = "periph", listKey = "basins",      basin = true,   optional = true },
@@ -1373,7 +1376,11 @@ local function runSequenced(context)
         -- Left Pane: Station & 3-Basin Status Summary
         writeAt(surf, 2, 8,  string.format("Deployer: %s | Dpt:%s", sStat.deployerOk and "OK" or "--", sStat.deployerDepotOk and "OK" or "--"), (sStat.deployerOk and sStat.deployerDepotOk) and colors.lime or colors.orange, colors.black)
         writeAt(surf, 2, 9,  string.format("Press   : %s | Saw:%s", sStat.pressOk and "OK" or "--", sStat.sawOk and "OK" or "--"), sStat.pressOk and colors.lime or colors.lightGray, colors.black)
-        writeAt(surf, 2, 10, string.format("Spout   : %d/%d sivi", sStat.spoutOnline, sStat.spoutCount), sStat.spoutOnline > 0 and colors.cyan or colors.lightGray, colors.black)
+        local spoutTxt = sStat.dynamicSpoutOk
+            and (sStat.spoutOnline > 0 and string.format("Spout   : DYN+%d sivi", sStat.spoutOnline) or "Spout   : DINAMIK OK")
+            or string.format("Spout   : %d/%d sivi", sStat.spoutOnline, sStat.spoutCount)
+        local spoutCol = sStat.dynamicSpoutOk and colors.lime or (sStat.spoutOnline > 0 and colors.cyan or colors.lightGray)
+        writeAt(surf, 2, 10, spoutTxt:sub(1, leftW - 1), spoutCol, colors.black)
         local basinLineTxt, basinLineCol = formatBasinLine(bStat)
         writeAt(surf, 2, 11, basinLineTxt:sub(1, leftW - 1), basinLineCol, colors.black)
         writeAt(surf, 2, 12, string.format("Input   : %s (%d)", sStat.inputOk and "OK" or "YOK", sStat.inputCount), sStat.inputOk and colors.lime or colors.red, colors.black)
@@ -1442,8 +1449,11 @@ local function runSequenced(context)
         writeAt(surf, 2, 4, "Press / Saw   : " .. shortPeriphLabel(st.pressDepot or "-", 13) .. " / " .. shortPeriphLabel(st.sawDepot or "-", 13), st.pressDepot and colors.lime or colors.gray, colors.black)
 
         local spoutList = {}
+        if st.dynamicSpout and st.dynamicSpoutDepot then
+            table.insert(spoutList, "DYN:" .. shortPeriphLabel(st.dynamicSpout, 8) .. "->" .. shortPeriphLabel(st.dynamicSpoutDepot, 8))
+        end
         for fl, dp in pairs(st.spouts or {}) do
-            table.insert(spoutList, fl:gsub("^[^:]+:", "") .. "->" .. shortPeriphLabel(dp, 9))
+            table.insert(spoutList, fl:gsub("^[^:]+:", "") .. "->" .. shortPeriphLabel(dp, 8))
         end
         table.sort(spoutList)
         writeAt(surf, 2, 5, ("Spoutlar      : " .. (#spoutList > 0 and table.concat(spoutList, ", ") or "(Yok)")):sub(1, w - 2), colors.cyan, colors.black)
@@ -1458,8 +1468,20 @@ local function runSequenced(context)
             writeAt(surf, 2, 9, "ADIM 2/7: Press altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "SAW_DEPOT" then
             writeAt(surf, 2, 9, "ADIM 3/7: Saw altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+        elseif calStage == "SPOUT_AUTO" then
+            local se = calSpoutEntries[calSpoutIdx]
+            if se then
+                local spShort = shortPeriphLabel(se.spout, 16)
+                if calForceDynamic or not se.fluid then
+                    writeAt(surf, 2, 9, string.format("DINAMIK SPOUT [%s] (Modemden Sivi Basilir)", spShort):sub(1, w - 2), colors.lime, colors.black)
+                    writeAt(surf, 2, 10, "Bu Spout'un altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+                else
+                    writeAt(surf, 2, 9, string.format("OTO SPOUT [%s]: %s (%dmB)", spShort, se.fluid, se.amount):sub(1, w - 2), colors.cyan, colors.black)
+                    writeAt(surf, 2, 10, "Altindaki Depot'a 1 blok koyun ([D]:Dinamik Yap)", colors.yellow, colors.black)
+                end
+            end
         elseif calStage == "SPOUT_FLUID" then
-            writeAt(surf, 2, 9, "ADIM 4/7: Spout Sivi ID (Basin adimina gec: bos Enter):", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 4/7: Modemsiz Spout Sivi ID (Gecmek: bos Enter):", colors.yellow, colors.black)
             clearLineAt(surf, 10, colors.gray)
             writeAt(surf, 2, 10, ("> " .. calFluidInput .. "_"):sub(1, w - 2), colors.white, colors.gray)
             writeAt(surf, 2, 11, "Ornek: minecraft:lava (Bossa Basin adimina gecer)", colors.lightGray, colors.black)
@@ -1476,10 +1498,12 @@ local function runSequenced(context)
         if calLastMsg ~= "" then
             writeAt(surf, 2, 13, calLastMsg:sub(1, w - 2), colors.lime, colors.black)
         end
-        writeAt(surf, 2, 15, string.format("Ag: %d Depot | %d Basin", #calDepots, #calBasins), colors.lightGray, colors.black)
+        writeAt(surf, 2, 15, string.format("Ag: %d Depot | %d Spout | %d Basin", #calDepots, #(discovered.spouts or {}), #calBasins), colors.lightGray, colors.black)
         writeAt(surf, 2, h - 1, statusToast:sub(1, w - 2), colors.yellow, colors.black)
         if calStage == "SPOUT_FLUID" then
             writeAt(surf, 2, h, "[Enter]:Onayla/Basin'e Gec | [Backspace]:Sil | [Esc]:Cik", colors.lightGray, colors.black)
+        elseif calStage == "SPOUT_AUTO" then
+            writeAt(surf, 2, h, "[D]:Dinamik Spout | [S]:Atla | [M]:Elle Sivi | [Esc]:Bitir", colors.lightGray, colors.black)
         else
             writeAt(surf, 2, h, "[S]:Bu Adimi Atla | [Esc/Q]:Kaydet ve Bitir", colors.lightGray, colors.black)
         end
@@ -1549,7 +1573,7 @@ local function runSequenced(context)
             tostring(sStat.ae2Ok), tostring(sStat.ae2IsDirectSide), tostring(sStat.trashOk),
             tostring(sStat.deployerOk), tostring(sStat.deployerDepotOk),
             tostring(sStat.pressOk), tostring(sStat.sawOk),
-            tostring(sStat.spoutOnline), tostring(sStat.spoutCount),
+            tostring(sStat.spoutOnline), tostring(sStat.spoutCount), tostring(sStat.dynamicSpoutOk),
             tostring(sStat.baseBusOpen),
             tostring(bStat and bStat.noneOk), tostring(bStat and bStat.heatedOk), tostring(bStat and bStat.superheatedOk),
             tostring(bStat and bStat.noneBusy), tostring(bStat and bStat.heatedBusy), tostring(bStat and bStat.superheatedBusy),
@@ -1586,9 +1610,10 @@ local function runSequenced(context)
             local bs = core.cfg.basins or {}
             local parts = {
                 "SEQ_CAL", calStage, calFluidInput, calLastMsg, statusToast,
-                tostring(#calDepots), tostring(#calBasins),
+                tostring(#calDepots), tostring(#calBasins), tostring(calSpoutIdx), tostring(calForceDynamic),
                 tostring(st.deployer), tostring(st.deployerDepot),
                 tostring(st.pressDepot), tostring(st.sawDepot),
+                tostring(st.dynamicSpout), tostring(st.dynamicSpoutDepot),
                 tostring(bs.none), tostring(bs.heated), tostring(bs.superheated)
             }
             for k, v in pairs(st.spouts or {}) do
@@ -1655,6 +1680,32 @@ local function runSequenced(context)
         return stg == "BASIN_NONE" or stg == "BASIN_HEATED" or stg == "BASIN_SUPERHEATED"
     end
 
+    local function enterPostSpoutStage()
+        if basinCore and #calBasins > 0 then
+            calBasinBaseline = basinCore:takeBasinSnapshot(calBasins)
+            calStage = "BASIN_NONE"
+            setToast("Normal (Isisiz) Basin icine 1 blok koyun ([S]:Atla)")
+        else
+            finishSeqCalibration("Istasyon kalibrasyonu tamamlandi!")
+        end
+    end
+
+    local function prepareNextAutoSpout()
+        local se = calSpoutEntries[calSpoutIdx]
+        if not se then
+            enterPostSpoutStage()
+            return
+        end
+        calForceDynamic = (se.fluid == nil)
+        calBaseline = core:takeDepotSnapshot(calDepots)
+        calStage = "SPOUT_AUTO"
+        if calForceDynamic then
+            setToast("Dinamik Spout altindaki Depot'a 1 blok koyun ([S]:Atla)")
+        else
+            setToast("Oto okunan [" .. tostring(se.fluid) .. "] Spout Depot'a 1 blok koyun")
+        end
+    end
+
     local function advanceCalStage(matchedPeriph)
         core.cfg.stations = core.cfg.stations or {}
         core.cfg.basins = core.cfg.basins or {}
@@ -1666,8 +1717,30 @@ local function runSequenced(context)
             calStage = "SAW_DEPOT"
         elseif calStage == "SAW_DEPOT" then
             if matchedPeriph then core.cfg.stations.sawDepot = matchedPeriph; core:saveConfig() end
-            calStage = "SPOUT_FLUID"
-            calFluidInput = ""
+            calSpoutEntries = core:scanNetworkSpouts(discovered.spouts)
+            if #calSpoutEntries > 0 then
+                calSpoutIdx = 1
+                prepareNextAutoSpout()
+            else
+                calStage = "SPOUT_FLUID"
+                calFluidInput = ""
+            end
+        elseif calStage == "SPOUT_AUTO" then
+            local se = calSpoutEntries[calSpoutIdx]
+            if matchedPeriph and se then
+                if calForceDynamic or not se.fluid then
+                    core.cfg.stations.dynamicSpout = se.spout
+                    core.cfg.stations.dynamicSpoutDepot = matchedPeriph
+                else
+                    core.cfg.stations.spouts = core.cfg.stations.spouts or {}
+                    core.cfg.stations.spoutLinks = core.cfg.stations.spoutLinks or {}
+                    core.cfg.stations.spouts[se.fluid] = matchedPeriph
+                    core.cfg.stations.spoutLinks[se.spout] = matchedPeriph
+                end
+                core:saveConfig()
+            end
+            calSpoutIdx = calSpoutIdx + 1
+            prepareNextAutoSpout()
         elseif calStage == "SPOUT_DEPOT" then
             if matchedPeriph and calFluidInput ~= "" then
                 core.cfg.stations.spouts = core.cfg.stations.spouts or {}
@@ -1684,7 +1757,7 @@ local function runSequenced(context)
             calStage = "BASIN_SUPERHEATED"
         elseif calStage == "BASIN_SUPERHEATED" then
             if matchedPeriph then core.cfg.basins.superheated = matchedPeriph; core:saveConfig() end
-            finishSeqCalibration("Sequenced + 3 Basin kalibrasyonu tamamlandi!")
+            finishSeqCalibration("Sequenced + Spout + Basin kalibrasyonu tamamlandi!")
         end
     end
 
@@ -1787,13 +1860,7 @@ local function runSequenced(context)
                     if key == keys.enter or key == keys.numPadEnter then
                         local trimmed = (calFluidInput:gsub("^%s+", ""):gsub("%s+$", ""))
                         if trimmed == "" then
-                            if basinCore and #calBasins > 0 then
-                                calBasinBaseline = basinCore:takeBasinSnapshot(calBasins)
-                                calStage = "BASIN_NONE"
-                                setToast("Normal (Isisiz) Basin icine 1 blok koyun ([S]:Atla)")
-                            else
-                                finishSeqCalibration("Istasyon kalibrasyonu tamamlandi!")
-                            end
+                            enterPostSpoutStage()
                         else
                             calFluidInput = trimmed
                             calBaseline = core:takeDepotSnapshot(calDepots)
@@ -1803,6 +1870,19 @@ local function runSequenced(context)
                     elseif key == keys.backspace then
                         calFluidInput = calFluidInput:sub(1, math.max(0, #calFluidInput - 1))
                     elseif key == keys.escape then
+                        finishSeqCalibration("Kalibrasyon kaydedilip cikildi.")
+                    end
+                elseif calStage == "SPOUT_AUTO" then
+                    if key == keys.d then
+                        calForceDynamic = not calForceDynamic
+                        setToast(calForceDynamic and "Dinamik Spout secildi: Depot'a 1 blok koyun." or "Otomatik Sabit Spout secildi.")
+                    elseif keys.m and key == keys.m then
+                        calFluidInput = ""
+                        calStage = "SPOUT_FLUID"
+                    elseif key == keys.s then
+                        calLastMsg = "[ATLANDI] Spout #" .. tostring(calSpoutIdx)
+                        advanceCalStage(nil)
+                    elseif key == keys.escape or key == keys.q then
                         finishSeqCalibration("Kalibrasyon kaydedilip cikildi.")
                     end
                 else

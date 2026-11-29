@@ -26,11 +26,14 @@ SequencedCore.DEFAULT_CONFIG = {
     ae2Name       = "",
     trashName     = nil,
     stations      = {
-        deployer      = nil,
-        deployerDepot = nil,
-        pressDepot    = nil,
-        sawDepot      = nil,
-        spouts        = {}
+        deployer          = nil,
+        deployerDepot     = nil,
+        pressDepot        = nil,
+        sawDepot          = nil,
+        spouts            = {},
+        spoutLinks        = {},
+        dynamicSpout      = nil,
+        dynamicSpoutDepot = nil
     },
     basins        = {
         none        = nil,
@@ -262,6 +265,7 @@ local function normalizeSequencedRecipe(rawKey, rec)
             elseif st.type == "filling" then
                 if type(st.fluid) ~= "string" or st.fluid == "" then return nil, nil end
                 entry.fluid = st.fluid
+                entry.amount = math.max(1, math.floor(tonumber(st.amount) or 1000))
             elseif st.type ~= "pressing" and st.type ~= "cutting" then
                 return nil, nil
             end
@@ -354,6 +358,7 @@ function SequencedCore.new(opts)
     self.cfg.mode = "SEQUENCED"
     self.cfg.stations = self.cfg.stations or deepCopy(SequencedCore.DEFAULT_CONFIG.stations)
     self.cfg.stations.spouts = self.cfg.stations.spouts or {}
+    self.cfg.stations.spoutLinks = self.cfg.stations.spoutLinks or {}
     self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
 
     return self
@@ -380,6 +385,7 @@ function SequencedCore:loadConfig()
         self.cfg.mode = "SEQUENCED"
         self.cfg.stations = self.cfg.stations or deepCopy(SequencedCore.DEFAULT_CONFIG.stations)
         self.cfg.stations.spouts = self.cfg.stations.spouts or {}
+        self.cfg.stations.spoutLinks = self.cfg.stations.spoutLinks or {}
         self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
         return true
     end
@@ -511,6 +517,7 @@ function SequencedCore:discoverPeripherals()
     local res = {
         deployers = {},
         depots = {},
+        spouts = {},
         basins = {},
         fluidTanks = {},
         inventories = {},
@@ -539,17 +546,19 @@ function SequencedCore:discoverPeripherals()
             table.insert(res.deployers, name)
         elseif isDepot then
             table.insert(res.depots, name)
+        elseif isSpout then
+            table.insert(res.spouts, name)
         elseif isBasin then
             table.insert(res.basins, name)
         elseif isProvider then
             table.insert(res.ae2Providers, name)
         elseif not isCrafter and not nameOrTypeContains(name, "redstone_relay") then
             local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
-            if not isTank and not isSpout then
+            if not isTank then
                 local okT, tVal = callPeriph(name, "tanks")
                 if okT and type(tVal) == "table" then isTank = true end
             end
-            if isTank and not isSpout then
+            if isTank then
                 table.insert(res.fluidTanks, name)
             end
 
@@ -567,6 +576,7 @@ function SequencedCore:discoverPeripherals()
 
     table.sort(res.deployers)
     table.sort(res.depots)
+    table.sort(res.spouts)
     table.sort(res.basins)
     table.sort(res.fluidTanks)
     table.sort(res.inventories)
@@ -630,6 +640,125 @@ function SequencedCore:autoDetectDeployer(deployersList)
         return deployers[1]
     end
     return nil
+end
+
+local SEQ_FLUID_ALIASES = {
+    ["c:milk"] = { ["minecraft:milk"] = true, ["neoforge:milk"] = true, ["farmersdelight:milk"] = true, ["create:milk"] = true },
+    ["c:water"] = { ["minecraft:water"] = true },
+    ["minecraft:water"] = { ["minecraft:water"] = true },
+    ["c:lava"] = { ["minecraft:lava"] = true },
+    ["minecraft:lava"] = { ["minecraft:lava"] = true },
+    ["c:honey"] = { ["create:honey"] = true, ["create:flowing_honey"] = true, ["productivebees:honey"] = true },
+    ["c:tea"] = { ["create:tea"] = true, ["create:flowing_tea"] = true },
+    ["c:chocolate"] = { ["create:chocolate"] = true, ["create:flowing_chocolate"] = true }
+}
+
+local function stripSeqFluidPrefix(fid)
+    local ns, p = tostring(fid or ""):match("^([^:]+):(.+)$")
+    if not ns then return tostring(fid or "") end
+    return ns .. ":" .. p:gsub("^flowing_", ""):gsub("^still_", "")
+end
+
+function SequencedCore:fluidMatchesMatcher(fluidName, matcher)
+    if type(fluidName) ~= "string" or type(matcher) ~= "string" then return false end
+    if matcher:sub(1, 1) ~= "#" then
+        return fluidName == matcher or stripSeqFluidPrefix(fluidName) == stripSeqFluidPrefix(matcher)
+    end
+    local tagName = matcher:sub(2)
+    local alias = SEQ_FLUID_ALIASES[tagName]
+    if alias and (alias[fluidName] or alias[stripSeqFluidPrefix(fluidName)]) then
+        return true
+    end
+    local tagLeaf = tagName:match("([^/:]+)$") or tagName
+    local fluidLeaf = stripSeqFluidPrefix(fluidName):match(":(.+)$") or fluidName
+    return fluidLeaf == tagLeaf
+end
+
+function SequencedCore:readSpoutFluid(spoutName)
+    if type(spoutName) ~= "string" or spoutName == "" or not isPeriphPresent(spoutName) then
+        return nil, 0, false
+    end
+    local ok, tanksTbl = callPeriph(spoutName, "tanks")
+    if not ok or type(tanksTbl) ~= "table" then
+        return nil, 0, true
+    end
+    for _, t in pairs(tanksTbl) do
+        if type(t) == "table" and type(t.name) == "string" and t.name ~= "" and t.name ~= "minecraft:empty" then
+            local amt = math.floor(tonumber(t.amount) or 0)
+            if amt > 0 then
+                return t.name, amt, true
+            end
+        end
+    end
+    return nil, 0, true
+end
+
+function SequencedCore:getFluidTankAmounts(periphName)
+    local fluids, totalMb = {}, 0
+    if type(periphName) ~= "string" or periphName == "" or not isPeriphPresent(periphName) then
+        return fluids, 0, false
+    end
+    local ok, tanksTbl = callPeriph(periphName, "tanks")
+    if not ok or type(tanksTbl) ~= "table" then
+        return fluids, 0, false
+    end
+    for _, t in pairs(tanksTbl) do
+        if type(t) == "table" and type(t.name) == "string" and t.name ~= "" and t.name ~= "minecraft:empty" then
+            local amt = math.floor(tonumber(t.amount) or 0)
+            if amt > 0 then
+                fluids[t.name] = (fluids[t.name] or 0) + amt
+                totalMb = totalMb + amt
+            end
+        end
+    end
+    return fluids, totalMb, true
+end
+
+function SequencedCore:getFluidTankSource()
+    local explicit = self.cfg.inputTankName
+    if type(explicit) == "string" and explicit ~= "" and isPeriphPresent(explicit) then
+        return explicit
+    end
+    local disc = self:discoverPeripherals()
+    if #disc.fluidTanks == 1 then
+        return disc.fluidTanks[1]
+    end
+    return nil
+end
+
+function SequencedCore:scanNetworkSpouts(spoutList)
+    local names = spoutList or self:discoverPeripherals().spouts
+    local out = {}
+    local infoBySpout = {}
+    local tasks = {}
+    for _, sname in ipairs(names) do
+        local sp = sname
+        table.insert(tasks, function()
+            local fl, amt = self:readSpoutFluid(sp)
+            infoBySpout[sp] = { spout = sp, fluid = fl, amount = amt }
+        end)
+    end
+    runParallel(tasks)
+    for _, sname in ipairs(names) do
+        if infoBySpout[sname] then
+            table.insert(out, infoBySpout[sname])
+        end
+    end
+    return out
+end
+
+function SequencedCore:drainSpoutFluid(spoutName, preferredDest)
+    local fl, amt = self:readSpoutFluid(spoutName)
+    if not fl or amt <= 0 then return 0 end
+    local dest = preferredDest or self:getFluidTankSource() or self.cfg.ae2Name
+    if type(dest) ~= "string" or dest == "" or not isPeriphPresent(dest) then
+        return 0
+    end
+    local okP, moved = callPeriph(spoutName, "pushFluid", dest, amt, fl)
+    if okP and (tonumber(moved) or 0) > 0 then return tonumber(moved) end
+    local okPull, pulled = callPeriph(dest, "pullFluid", spoutName, amt, fl)
+    if okPull and (tonumber(pulled) or 0) > 0 then return tonumber(pulled) end
+    return 0
 end
 
 function SequencedCore:takeDepotSnapshot(depotNames)
@@ -808,7 +937,9 @@ function SequencedCore:matchRecipe(invCounts)
         if okIngredients then
             local okSt = self:validateRecipeStations(rec)
             if okSt then
-                return rec
+                if self:hasEnoughDynamicSpoutFluids(rec) then
+                    return rec
+                end
             elseif not fallbackCandidate then
                 fallbackCandidate = rec
             end
@@ -820,6 +951,45 @@ end
 --==============================================================================
 -- Station Validation & Sequenced State Machine (step)
 --==============================================================================
+
+function SequencedCore:resolveFillingTarget(stepObj)
+    if type(stepObj) ~= "table" then return nil, "Gecersiz adim" end
+    local st = self.cfg.stations or {}
+
+    -- 1. Live-read wired Spouts linked via stations.spoutLinks[spoutName] = depotName
+    for spoutPeriph, depotName in pairs(st.spoutLinks or {}) do
+        local isDyn = (st.dynamicSpout == spoutPeriph and st.dynamicSpoutDepot ~= nil and st.dynamicSpoutDepot ~= "")
+        if not isDyn and isPeriphPresent(spoutPeriph) and isPeriphPresent(depotName) then
+            local sFluid, sAmt = self:readSpoutFluid(spoutPeriph)
+            if sFluid and sAmt > 0 and self:fluidMatchesMatcher(sFluid, stepObj.fluid) then
+                return { mode = "LIVE_SPOUT", depot = depotName, spout = spoutPeriph, fluid = sFluid }, nil
+            end
+        end
+    end
+
+    -- 2. Static fluid -> depot mapping (stations.spouts[fluid] = depotName)
+    local spouts = st.spouts or {}
+    local staticDepot = spouts[stepObj.fluid]
+    if not staticDepot then
+        for fKey, dName in pairs(spouts) do
+            if self:fluidMatchesMatcher(fKey, stepObj.fluid) or self:fluidMatchesMatcher(stepObj.fluid, fKey) then
+                staticDepot = dName
+                break
+            end
+        end
+    end
+    if staticDepot and isPeriphPresent(staticDepot) then
+        return { mode = "STATIC_MAP", depot = staticDepot }, nil
+    end
+
+    -- 3. Single Dynamic Spout (stations.dynamicSpout + stations.dynamicSpoutDepot)
+    if type(st.dynamicSpout) == "string" and st.dynamicSpout ~= "" and isPeriphPresent(st.dynamicSpout)
+        and type(st.dynamicSpoutDepot) == "string" and st.dynamicSpoutDepot ~= "" and isPeriphPresent(st.dynamicSpoutDepot) then
+        return { mode = "DYNAMIC_SPOUT", depot = st.dynamicSpoutDepot, spout = st.dynamicSpout }, nil
+    end
+
+    return nil, "Spout Depot eksik: " .. tostring(stepObj.fluid)
+end
 
 function SequencedCore:getDepotForStep(stepObj)
     if type(stepObj) ~= "table" then return nil, "Gecersiz adim" end
@@ -843,12 +1013,9 @@ function SequencedCore:getDepotForStep(stepObj)
         end
         return st.sawDepot, nil
     elseif stepObj.type == "filling" then
-        local spouts = st.spouts or {}
-        local depot = spouts[stepObj.fluid]
-        if not (depot and isPeriphPresent(depot)) then
-            return nil, "Spout Depot eksik: " .. tostring(stepObj.fluid)
-        end
-        return depot, nil
+        local target, err = self:resolveFillingTarget(stepObj)
+        if not target then return nil, err end
+        return target.depot, nil, target
     end
     return nil, "Desteklenmeyen adim: " .. tostring(stepObj.type)
 end
@@ -857,13 +1024,69 @@ function SequencedCore:validateRecipeStations(recipe)
     if type(recipe) ~= "table" or type(recipe.sequence) ~= "table" then
         return false, "Gecersiz tarif"
     end
+    local needsTank = false
     for _, stepObj in ipairs(recipe.sequence) do
-        local depot, err = self:getDepotForStep(stepObj)
+        local depot, err, fillTarget = self:getDepotForStep(stepObj)
         if not depot then
             return false, err
         end
+        if fillTarget and fillTarget.mode == "DYNAMIC_SPOUT" then
+            local reqAmt = math.max(1, math.floor(tonumber(stepObj.amount) or 1000))
+            local sFluid, sAmt = self:readSpoutFluid(fillTarget.spout)
+            if not (sFluid and sAmt >= reqAmt * (tonumber(recipe.loops) or 1) and self:fluidMatchesMatcher(sFluid, stepObj.fluid)) then
+                needsTank = true
+            end
+        end
+    end
+    if needsTank and not self:getFluidTankSource() then
+        return false, "Dinamik Spout icin Input Tank bagli degil!"
     end
     return true, nil
+end
+
+function SequencedCore:hasEnoughDynamicSpoutFluids(recipe)
+    if type(recipe) ~= "table" or type(recipe.sequence) ~= "table" then return true end
+    local dynNeeds = {}
+    local hasDyn = false
+    local dynSpout = nil
+    local loops = math.max(1, math.floor(tonumber(recipe.loops) or 1))
+    for _, stepObj in ipairs(recipe.sequence) do
+        if stepObj.type == "filling" then
+            local target = self:resolveFillingTarget(stepObj)
+            if target and target.mode == "DYNAMIC_SPOUT" then
+                hasDyn = true
+                dynSpout = target.spout
+                local amt = math.max(1, math.floor(tonumber(stepObj.amount) or 1000)) * loops
+                dynNeeds[stepObj.fluid] = (dynNeeds[stepObj.fluid] or 0) + amt
+            end
+        end
+    end
+    if not hasDyn then return true end
+
+    local pool = {}
+    local tankSrc = self:getFluidTankSource()
+    if tankSrc then
+        local tankFluids = self:getFluidTankAmounts(tankSrc)
+        for fn, fa in pairs(tankFluids) do pool[fn] = (pool[fn] or 0) + fa end
+    end
+    if dynSpout then
+        local sf, sa = self:readSpoutFluid(dynSpout)
+        if sf and sa > 0 then pool[sf] = (pool[sf] or 0) + sa end
+    end
+
+    for fMatcher, needed in pairs(dynNeeds) do
+        local rem = needed
+        for fn, avail in pairs(pool) do
+            if avail > 0 and self:fluidMatchesMatcher(fn, fMatcher) then
+                local take = math.min(avail, rem)
+                pool[fn] = avail - take
+                rem = rem - take
+                if rem <= 0 then break end
+            end
+        end
+        if rem > 0 then return false end
+    end
+    return true
 end
 
 function SequencedCore:getStationStatus(cachedInputCount, cachedInputOk)
@@ -873,14 +1096,26 @@ function SequencedCore:getStationStatus(cachedInputCount, cachedInputOk)
         local _, _, cnt, ok = self:getInventoryCounts(self.cfg.inputName)
         inputOk, inputCount = ok, cnt
     end
+    local countedDepots = {}
     local spoutCount = 0
     local spoutOnline = 0
     for _, dName in pairs(st.spouts or {}) do
-        if type(dName) == "string" and dName ~= "" then
+        if type(dName) == "string" and dName ~= "" and not countedDepots[dName] then
+            countedDepots[dName] = true
             spoutCount = spoutCount + 1
             if isPeriphPresent(dName) then spoutOnline = spoutOnline + 1 end
         end
     end
+    for spName, dName in pairs(st.spoutLinks or {}) do
+        if type(dName) == "string" and dName ~= "" and not countedDepots[dName] then
+            countedDepots[dName] = true
+            spoutCount = spoutCount + 1
+            if isPeriphPresent(spName) and isPeriphPresent(dName) then spoutOnline = spoutOnline + 1 end
+        end
+    end
+    local dynamicSpoutOk = (type(st.dynamicSpout) == "string" and st.dynamicSpout ~= "" and isPeriphPresent(st.dynamicSpout)
+        and type(st.dynamicSpoutDepot) == "string" and st.dynamicSpoutDepot ~= "" and isPeriphPresent(st.dynamicSpoutDepot)) == true
+
     local status = {
         inputOk          = inputOk == true,
         inputCount       = tonumber(inputCount) or 0,
@@ -893,6 +1128,7 @@ function SequencedCore:getStationStatus(cachedInputCount, cachedInputOk)
         sawOk            = isPeriphPresent(st.sawDepot),
         spoutCount       = spoutCount,
         spoutOnline      = spoutOnline,
+        dynamicSpoutOk   = dynamicSpoutOk,
         baseBusOpen      = self:isBaseBusOpen()
     }
     self.lastStationStatus = status
@@ -910,6 +1146,9 @@ function SequencedCore:findMatchingInputSlot(invSlots, matcher)
 end
 
 function SequencedCore:resetActiveJob()
+    if self.activeJob and self.activeJob.usedDynamicSpout then
+        self:drainSpoutFluid(self.activeJob.usedDynamicSpout)
+    end
     self.activeJob = nil
     self.lastError = nil
     self.status = self.paused and "PAUSED" or "IDLE"
@@ -970,7 +1209,7 @@ function SequencedCore:executeMoveToStation()
     local job = self.activeJob
     local rec = job.recipe
     local seqStep = rec.sequence[job.stepIdx]
-    local targetDepot, stErr = self:getDepotForStep(seqStep)
+    local targetDepot, stErr, fillTarget = self:getDepotForStep(seqStep)
     if not targetDepot then
         self.paused = true
         self.status = "ERROR"
@@ -982,6 +1221,64 @@ function SequencedCore:executeMoveToStation()
     local _, invSlots, invTotal, invOk = self:getInventoryCounts(inputName)
     self:cacheInventoryTags(inputName, invSlots)
     self:getStationStatus(invTotal, invOk)
+
+    -- 0. If Dynamic Spout filling step, prepare exact fluid in dynamicSpout BEFORE moving/pouring!
+    job.usedDynamicSpout = nil
+    if seqStep.type == "filling" and fillTarget and fillTarget.mode == "DYNAMIC_SPOUT" then
+        local spoutName = fillTarget.spout
+        local tankSrc = self:getFluidTankSource()
+        local reqAmt = math.max(1, math.floor(tonumber(seqStep.amount) or 1000))
+        local curFluid, curAmt = self:readSpoutFluid(spoutName)
+
+        if curFluid and curAmt > 0 and not self:fluidMatchesMatcher(curFluid, seqStep.fluid) then
+            self:drainSpoutFluid(spoutName, tankSrc)
+            curFluid, curAmt = self:readSpoutFluid(spoutName)
+            if curFluid and curAmt > 0 and not self:fluidMatchesMatcher(curFluid, seqStep.fluid) then
+                self.paused = true
+                self.status = "ERROR"
+                self.lastError = "Dinamik Spout icindeki eski sivi bosaltilamadi: " .. tostring(curFluid)
+                return { action = "ERROR", error = self.lastError }
+            end
+        end
+
+        local haveAmt = (curFluid and self:fluidMatchesMatcher(curFluid, seqStep.fluid)) and curAmt or 0
+        if haveAmt < reqAmt then
+            if not tankSrc then
+                self.paused = true
+                self.status = "ERROR"
+                self.lastError = "Dinamik Spout icin Input Tank bagli degil!"
+                return { action = "ERROR", error = self.lastError }
+            end
+            local needMb = reqAmt - haveAmt
+            local tankFluids = self:getFluidTankAmounts(tankSrc)
+            local chosenFluid = nil
+            for fn, fa in pairs(tankFluids) do
+                if fa > 0 and self:fluidMatchesMatcher(fn, seqStep.fluid) then
+                    chosenFluid = fn
+                    break
+                end
+            end
+            if not chosenFluid then
+                self.paused = true
+                self.status = "ERROR"
+                self.lastError = "Input Tank'ta sivi yok: " .. tostring(seqStep.fluid)
+                return { action = "ERROR", error = self.lastError }
+            end
+            local okF, movedF = callPeriph(tankSrc, "pushFluid", spoutName, needMb, chosenFluid)
+            local actualF = (okF and tonumber(movedF)) or 0
+            if actualF <= 0 then
+                local okPF, pulledF = callPeriph(spoutName, "pullFluid", tankSrc, needMb, chosenFluid)
+                actualF = (okPF and tonumber(pulledF)) or 0
+            end
+            if actualF < needMb then
+                self.paused = true
+                self.status = "ERROR"
+                self.lastError = "Dinamik Spout'a yeterli sivi basilamadi (" .. tostring(seqStep.fluid) .. ")"
+                return { action = "ERROR", error = self.lastError }
+            end
+        end
+        job.usedDynamicSpout = spoutName
+    end
 
     -- 1. Place base item (Loop 1, Step 1) or transfer transitionalItem from currentDepot -> targetDepot
     if job.currentDepot == nil then
@@ -1134,15 +1431,28 @@ function SequencedCore:step()
         end
 
         if completed then
+            local finishedDynSpout = job.usedDynamicSpout
+            job.usedDynamicSpout = nil
+
             job.stepIdx = job.stepIdx + 1
             if job.stepIdx > #job.recipe.sequence then
                 job.stepIdx = 1
                 job.loop = job.loop + 1
             end
             if job.loop > job.recipe.loops then
+                if finishedDynSpout then self:drainSpoutFluid(finishedDynSpout) end
                 job.state = "FINISH_JOB"
                 return self:finishActiveJob()
             else
+                if finishedDynSpout then
+                    local nextSt = job.recipe.sequence[job.stepIdx]
+                    local curStFluid = nil
+                    local sf = self:readSpoutFluid(finishedDynSpout)
+                    curStFluid = sf
+                    if not (nextSt and nextSt.type == "filling" and curStFluid and self:fluidMatchesMatcher(curStFluid, nextSt.fluid)) then
+                        self:drainSpoutFluid(finishedDynSpout)
+                    end
+                end
                 job.state = "MOVE_TO_STATION"
                 return { action = "STEP_DONE", recipe = job.recipe.name, loop = job.loop, stepIdx = job.stepIdx }
             end

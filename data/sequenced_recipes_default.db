@@ -117,7 +117,7 @@
     loops = 1,
     totalCount = 1,
     ingredients = { ["#c:dusts/obsidian"] = 1 },
-    sequence = { { type = "filling", fluid = "minecraft:lava" }, { type = "pressing" }, { type = "pressing" } },
+    sequence = { { type = "filling", fluid = "minecraft:lava", amount = 500 }, { type = "pressing" }, { type = "pressing" } },
   },
   ["create:track"] = {
     name = "Track",
@@ -273,7 +273,7 @@
     loops = 2,
     totalCount = 3,
     ingredients = { ["fargostalismans:gold_talisman"] = 1, ["minecraft:string"] = 2 },
-    sequence = { { type = "deploying", item = "minecraft:string" }, { type = "filling", fluid = "aeronautics:levitite_blend" } },
+    sequence = { { type = "deploying", item = "minecraft:string" }, { type = "filling", fluid = "aeronautics:levitite_blend", amount = 500 } },
   },
   ["fargostalismans:mechanical_cart"] = {
     name = "Mechanical Cart",
@@ -297,7 +297,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/bronze"] = 2, ["#c:plates/bronze"] = 1, ["modern_industrialization:bronze_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:bronze_curved_plate" }, { type = "deploying", item = "#c:gears/bronze" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:bronze_curved_plate" }, { type = "deploying", item = "#c:gears/bronze" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["modern_industrialization:copper_drill_head"] = {
     name = "Copper Drill Head",
@@ -309,7 +309,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/copper"] = 2, ["#c:plates/copper"] = 1, ["modern_industrialization:copper_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:copper_curved_plate" }, { type = "deploying", item = "#c:gears/copper" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:copper_curved_plate" }, { type = "deploying", item = "#c:gears/copper" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["modern_industrialization:gold_drill_head"] = {
     name = "Gold Drill Head",
@@ -321,7 +321,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/gold"] = 2, ["#c:plates/gold"] = 1, ["modern_industrialization:gold_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:gold_curved_plate" }, { type = "deploying", item = "#c:gears/gold" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:gold_curved_plate" }, { type = "deploying", item = "#c:gears/gold" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["modern_industrialization:industrial_tnt"] = {
     name = "Industrial Tnt",
@@ -333,7 +333,7 @@
     loops = 4,
     totalCount = 9,
     ingredients = { ["#minecraft:sand"] = 4, ["minecraft:flint"] = 4, ["minecraft:tnt"] = 1 },
-    sequence = { { type = "filling", fluid = "modern_industrialization:toluene" }, { type = "deploying", item = "#minecraft:sand" }, { type = "filling", fluid = "modern_industrialization:nitrogen" }, { type = "deploying", item = "minecraft:flint" } },
+    sequence = { { type = "filling", fluid = "modern_industrialization:toluene", amount = 75 }, { type = "deploying", item = "#minecraft:sand" }, { type = "filling", fluid = "modern_industrialization:nitrogen", amount = 250 }, { type = "deploying", item = "minecraft:flint" } },
   },
   ["modern_industrialization:silicon_wafer"] = {
     name = "Silicon Wafer",
@@ -345,7 +345,7 @@
     loops = 1,
     totalCount = 1,
     ingredients = { ["modern_industrialization:monocrystalline_silicon"] = 1 },
-    sequence = { { type = "filling", fluid = "modern_industrialization:lubricant" }, { type = "cutting" } },
+    sequence = { { type = "filling", fluid = "modern_industrialization:lubricant", amount = 1 }, { type = "cutting" } },
   },
   ["modern_industrialization:stainless_steel_drill_head"] = {
     name = "Stainless Steel Drill Head",
@@ -357,7 +357,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/stainless_steel"] = 2, ["#c:plates/stainless_steel"] = 1, ["modern_industrialization:stainless_steel_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:stainless_steel_curved_plate" }, { type = "deploying", item = "#c:gears/stainless_steel" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:stainless_steel_curved_plate" }, { type = "deploying", item = "#c:gears/stainless_steel" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["modern_industrialization:steel_drill_head"] = {
     name = "Steel Drill Head",
@@ -369,7 +369,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/steel"] = 2, ["#c:plates/steel"] = 1, ["modern_industrialization:steel_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:steel_curved_plate" }, { type = "deploying", item = "#c:gears/steel" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:steel_curved_plate" }, { type = "deploying", item = "#c:gears/steel" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["modern_industrialization:titanium_drill_head"] = {
     name = "Titanium Drill Head",
@@ -381,7 +381,7 @@
     loops = 2,
     totalCount = 5,
     ingredients = { ["#c:gears/titanium"] = 2, ["#c:plates/titanium"] = 1, ["modern_industrialization:titanium_curved_plate"] = 2 },
-    sequence = { { type = "deploying", item = "modern_industrialization:titanium_curved_plate" }, { type = "deploying", item = "#c:gears/titanium" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy" } },
+    sequence = { { type = "deploying", item = "modern_industrialization:titanium_curved_plate" }, { type = "deploying", item = "#c:gears/titanium" }, { type = "filling", fluid = "modern_industrialization:soldering_alloy", amount = 35 } },
   },
   ["nep:hardened_obsidian_plate"] = {
     name = "Hardened Obsidian Plate",
@@ -393,7 +393,7 @@
     loops = 1,
     totalCount = 1,
     ingredients = { ["#c:dusts/obsidian"] = 1 },
-    sequence = { { type = "pressing" }, { type = "filling", fluid = "minecraft:water" }, { type = "cutting" }, { type = "filling", fluid = "minecraft:lava" }, { type = "pressing" } },
+    sequence = { { type = "pressing" }, { type = "filling", fluid = "minecraft:water", amount = 500 }, { type = "cutting" }, { type = "filling", fluid = "minecraft:lava", amount = 500 }, { type = "pressing" } },
   },
   ["nep:sequenced_assembly_matrix"] = {
     name = "Sequenced Assembly Matrix",

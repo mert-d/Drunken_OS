@@ -226,7 +226,8 @@ def parse_sequenced_recipe(data):
             fluid_id = normalize_fluid(fluid_spec)
             if not fluid_id:
                 return None, "filling_unresolved_fluid"
-            sequence.append({"type": "filling", "fluid": fluid_id})
+            fluid_amt = max(1, int(fluid_spec.get("amount") or 1000)) if isinstance(fluid_spec, dict) else 1000
+            sequence.append({"type": "filling", "fluid": fluid_id, "amount": fluid_amt})
 
         else:
             return None, f"unsupported_step:{stype}"
@@ -542,6 +543,8 @@ def format_lua_db(db):
                     fields.append(f"item = {lua_quote(step['item'])}")
                 if "fluid" in step:
                     fields.append(f"fluid = {lua_quote(step['fluid'])}")
+                if "amount" in step:
+                    fields.append(f"amount = {int(step['amount'])}")
                 if step.get("keepHeldItem"):
                     fields.append("keepHeldItem = true")
                 seq_parts.append("{ " + ", ".join(fields) + " }")
