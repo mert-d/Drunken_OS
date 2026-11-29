@@ -17,6 +17,14 @@ BasinCore.DEFAULT_RECIPES_PATHS = {
 BasinCore.BASE_BUS_PROTOCOL = "DRUNKEN_BASE_BUS"
 BasinCore.NODE_TYPE = "BASIN_MIXER"
 BasinCore.HEAT_LEVELS = { "none", "heated", "superheated" }
+BasinCore.SLOT_DEFS = {
+    { slot = "none",              proc = "mixing",     heat = "none",        cfgTable = "basins",      label = "Mix-Normal" },
+    { slot = "heated",            proc = "mixing",     heat = "heated",      cfgTable = "basins",      label = "Mix-Heated" },
+    { slot = "superheated",       proc = "mixing",     heat = "superheated", cfgTable = "basins",      label = "Mix-Super" },
+    { slot = "press_none",        proc = "compacting", heat = "none",        cfgTable = "pressBasins", label = "Prs-Normal" },
+    { slot = "press_heated",      proc = "compacting", heat = "heated",      cfgTable = "pressBasins", label = "Prs-Heated" },
+    { slot = "press_superheated", proc = "compacting", heat = "superheated", cfgTable = "pressBasins", label = "Prs-Super" }
+}
 BasinCore.DIRECT_SIDES = { "left", "right", "top", "bottom", "front", "back" }
 
 BasinCore.DEFAULT_CONFIG = {
@@ -26,6 +34,11 @@ BasinCore.DEFAULT_CONFIG = {
     inputTankName = nil,
     ae2Name       = "",
     basins        = {
+        none        = nil,
+        heated      = nil,
+        superheated = nil
+    },
+    pressBasins   = {
         none        = nil,
         heated      = nil,
         superheated = nil
@@ -302,6 +315,10 @@ local function normalizeBasinRecipe(rawKey, rec)
     if heat ~= "none" and heat ~= "heated" and heat ~= "superheated" then
         return nil, nil
     end
+    local proc = tostring(rec.processType or rec.process_type or "mixing"):lower()
+    if proc ~= "mixing" and proc ~= "compacting" then
+        return nil, nil
+    end
 
     local normIngs = {}
     local calcTotal = 0
@@ -372,6 +389,7 @@ local function normalizeBasinRecipe(rawKey, rec)
     return rKey, {
         name             = rec.name or rKey,
         result           = primaryResult or rKey,
+        processType      = proc,
         heatRequirement  = heat,
         totalCount       = tonumber(rec.totalCount) or calcTotal,
         ingredients      = normIngs,
@@ -391,6 +409,7 @@ function BasinCore.new(opts)
     if self.sharedMode then
         self.cfg = opts.sharedConfig
         self.cfg.basins = self.cfg.basins or { none = nil, heated = nil, superheated = nil }
+        self.cfg.pressBasins = self.cfg.pressBasins or { none = nil, heated = nil, superheated = nil }
     else
         self.cfg = deepCopy(BasinCore.DEFAULT_CONFIG)
     end
@@ -404,8 +423,8 @@ function BasinCore.new(opts)
 
     self.paused = false
     self.status = "IDLE"
-    self.activeJobs = { none = nil, heated = nil, superheated = nil }
-    self.warnings = { none = nil, heated = nil, superheated = nil }
+    self.activeJobs = {}
+    self.warnings = {}
     self.totalCrafted = 0
     self.lastRecipe = nil
     self.lastCraftTs = nil
@@ -433,23 +452,12 @@ function BasinCore.new(opts)
         end
     end
 
-    if not self.sharedMode and type(opts.config) == "table" then
+    if type(opts.config) == "table" then
         for k, v in pairs(opts.config) do
-            if k == "basins" and type(v) == "table" then
-                self.cfg.basins = deepCopy(BasinCore.DEFAULT_CONFIG.basins)
+            if (k == "basins" or k == "pressBasins") and type(v) == "table" then
+                self.cfg[k] = self.cfg[k] or { none = nil, heated = nil, superheated = nil }
                 for bk, bv in pairs(v) do
-                    self.cfg.basins[bk] = deepCopy(bv)
-                end
-            else
-                self.cfg[k] = deepCopy(v)
-            end
-        end
-    elseif self.sharedMode and type(opts.config) == "table" then
-        for k, v in pairs(opts.config) do
-            if k == "basins" and type(v) == "table" then
-                self.cfg.basins = self.cfg.basins or {}
-                for bk, bv in pairs(v) do
-                    self.cfg.basins[bk] = deepCopy(bv)
+                    self.cfg[k][bk] = deepCopy(bv)
                 end
             else
                 self.cfg[k] = deepCopy(v)
@@ -457,6 +465,7 @@ function BasinCore.new(opts)
         end
     end
     self.cfg.basins = self.cfg.basins or { none = nil, heated = nil, superheated = nil }
+    self.cfg.pressBasins = self.cfg.pressBasins or { none = nil, heated = nil, superheated = nil }
 
     return self
 end
@@ -465,10 +474,10 @@ function BasinCore:loadConfig()
     local loaded = readSerializedTable(self.configPath)
     if type(loaded) == "table" then
         for k, v in pairs(loaded) do
-            if k == "basins" and type(v) == "table" then
-                self.cfg.basins = deepCopy(BasinCore.DEFAULT_CONFIG.basins)
+            if (k == "basins" or k == "pressBasins") and type(v) == "table" then
+                self.cfg[k] = deepCopy(BasinCore.DEFAULT_CONFIG[k])
                 for bk, bv in pairs(v) do
-                    self.cfg.basins[bk] = deepCopy(bv)
+                    self.cfg[k][bk] = deepCopy(bv)
                 end
             else
                 self.cfg[k] = deepCopy(v)
@@ -478,6 +487,7 @@ function BasinCore:loadConfig()
             self.cfg.mode = "BASIN"
         end
         self.cfg.basins = self.cfg.basins or deepCopy(BasinCore.DEFAULT_CONFIG.basins)
+        self.cfg.pressBasins = self.cfg.pressBasins or deepCopy(BasinCore.DEFAULT_CONFIG.pressBasins)
         return true
     end
     return false
@@ -891,13 +901,24 @@ function BasinCore:fluidMatchesMatcher(fluidName, matcher)
 end
 
 --==============================================================================
--- Parallel 3-Heat Basin State Machine (pollActiveJobs + tryStartJobs)
+-- Parallel 6-Slot Basin State Machine (3 Mixer + 3 Press Basins)
 --==============================================================================
+
+local function slotForRecipe(rec)
+    local proc = (rec and rec.processType == "compacting") and "compacting" or "mixing"
+    local heat = (rec and rec.heatRequirement) or "none"
+    if proc == "compacting" then
+        return "press_" .. heat, "pressBasins", proc, heat
+    end
+    return heat, "basins", "mixing", heat
+end
 
 function BasinCore:hasAnyConfiguredBasin()
     local b = self.cfg.basins or {}
+    local p = self.cfg.pressBasins or {}
     for _, heat in ipairs(BasinCore.HEAT_LEVELS) do
-        if type(b[heat]) == "string" and b[heat] ~= "" then
+        if (type(b[heat]) == "string" and b[heat] ~= "")
+            or (type(p[heat]) == "string" and p[heat] ~= "") then
             return true
         end
     end
@@ -906,20 +927,20 @@ end
 
 function BasinCore:countActiveJobs()
     local n = 0
-    for _, heat in ipairs(BasinCore.HEAT_LEVELS) do
-        if self.activeJobs[heat] ~= nil then n = n + 1 end
+    for _, def in ipairs(BasinCore.SLOT_DEFS) do
+        if self.activeJobs[def.slot] ~= nil then n = n + 1 end
     end
     return n
 end
 
-function BasinCore:resetActiveJobs(targetHeat)
-    if targetHeat then
-        self.activeJobs[targetHeat] = nil
-        self.warnings[targetHeat] = nil
+function BasinCore:resetActiveJobs(targetSlot)
+    if targetSlot then
+        self.activeJobs[targetSlot] = nil
+        self.warnings[targetSlot] = nil
     else
-        for _, h in ipairs(BasinCore.HEAT_LEVELS) do
-            self.activeJobs[h] = nil
-            self.warnings[h] = nil
+        for _, def in ipairs(BasinCore.SLOT_DEFS) do
+            self.activeJobs[def.slot] = nil
+            self.warnings[def.slot] = nil
         end
     end
     self.lastError = nil
@@ -929,6 +950,7 @@ end
 
 function BasinCore:getBasinStatus(cachedInputCount, cachedInputOk)
     local b = self.cfg.basins or {}
+    local p = self.cfg.pressBasins or {}
     local inputOk, inputCount = cachedInputOk, cachedInputCount
     if inputOk == nil then
         local _, _, cnt, ok = self:getInventoryCounts(self.cfg.inputName)
@@ -937,19 +959,28 @@ function BasinCore:getBasinStatus(cachedInputCount, cachedInputOk)
     local tankName = self.cfg.inputTankName
     local tankOk = (type(tankName) == "string" and tankName ~= "" and isPeriphPresent(tankName)) == true
     local status = {
-        inputOk         = inputOk == true,
-        inputCount      = tonumber(inputCount) or 0,
-        tankOk          = tankOk,
-        ae2Ok           = isPeriphPresent(self.cfg.ae2Name),
-        ae2IsDirectSide = isDirectSide(self.cfg.ae2Name),
-        noneOk          = (type(b.none) == "string" and b.none ~= "" and isPeriphPresent(b.none)) == true,
-        heatedOk        = (type(b.heated) == "string" and b.heated ~= "" and isPeriphPresent(b.heated)) == true,
-        superheatedOk   = (type(b.superheated) == "string" and b.superheated ~= "" and isPeriphPresent(b.superheated)) == true,
-        noneBusy        = self.activeJobs.none ~= nil,
-        heatedBusy      = self.activeJobs.heated ~= nil,
-        superheatedBusy = self.activeJobs.superheated ~= nil,
-        baseBusOpen     = self:isBaseBusOpen()
+        inputOk              = inputOk == true,
+        inputCount           = tonumber(inputCount) or 0,
+        tankOk               = tankOk,
+        ae2Ok                = isPeriphPresent(self.cfg.ae2Name),
+        ae2IsDirectSide      = isDirectSide(self.cfg.ae2Name),
+        noneOk               = (type(b.none) == "string" and b.none ~= "" and isPeriphPresent(b.none)) == true,
+        heatedOk             = (type(b.heated) == "string" and b.heated ~= "" and isPeriphPresent(b.heated)) == true,
+        superheatedOk        = (type(b.superheated) == "string" and b.superheated ~= "" and isPeriphPresent(b.superheated)) == true,
+        noneBusy             = self.activeJobs.none ~= nil,
+        heatedBusy           = self.activeJobs.heated ~= nil,
+        superheatedBusy      = self.activeJobs.superheated ~= nil,
+        pressNoneOk          = (type(p.none) == "string" and p.none ~= "" and isPeriphPresent(p.none)) == true,
+        pressHeatedOk        = (type(p.heated) == "string" and p.heated ~= "" and isPeriphPresent(p.heated)) == true,
+        pressSuperheatedOk   = (type(p.superheated) == "string" and p.superheated ~= "" and isPeriphPresent(p.superheated)) == true,
+        pressNoneBusy        = self.activeJobs.press_none ~= nil,
+        pressHeatedBusy      = self.activeJobs.press_heated ~= nil,
+        pressSuperheatedBusy = self.activeJobs.press_superheated ~= nil,
+        baseBusOpen          = self:isBaseBusOpen()
     }
+    status.anyPressConfigured = (type(p.none) == "string" and p.none ~= "")
+        or (type(p.heated) == "string" and p.heated ~= "")
+        or (type(p.superheated) == "string" and p.superheated ~= "")
     self.lastBasinStatus = status
     return status
 end
@@ -1002,8 +1033,9 @@ function BasinCore:pollActiveJobs()
     local timeoutLimit = tonumber(self.basinTimeout or self.cfg.basinTimeout or self.cfg.stepTimeout) or 20.0
     local now = safeClock()
 
-    for _, heat in ipairs(BasinCore.HEAT_LEVELS) do
-        local job = self.activeJobs[heat]
+    for _, def in ipairs(BasinCore.SLOT_DEFS) do
+        local slotKey = def.slot
+        local job = self.activeJobs[slotKey]
         if job then
             local basinName = job.basinName
             if isPeriphPresent(basinName) then
@@ -1018,7 +1050,7 @@ function BasinCore:pollActiveJobs()
                 if job.phase ~= "DRAINING" and isRecipeOutputReady(self, job, basinCounts, basinFluids) then
                     job.phase = "DRAINING"
                     job.timedOut = false
-                    self.warnings[heat] = nil
+                    self.warnings[slotKey] = nil
                 end
 
                 if job.phase == "DRAINING" then
@@ -1047,7 +1079,6 @@ function BasinCore:pollActiveJobs()
                         end
                     end
 
-                    -- Re-verify whether outputs were drained from the Basin
                     local postCounts = self:getInventoryCounts(basinName)
                     local itemsEmpty = true
                     for _, resSpec in ipairs(rec.results or {}) do
@@ -1070,23 +1101,24 @@ function BasinCore:pollActiveJobs()
                     end
 
                     if itemsEmpty and fluidsEmpty then
-                        self.activeJobs[heat] = nil
-                        self.warnings[heat] = nil
+                        self.activeJobs[slotKey] = nil
+                        self.warnings[slotKey] = nil
                         self.totalCrafted = self.totalCrafted + 1
                         self.lastRecipe = rec.name
                         self.lastCraftTs = safeEpochUtc()
                         self.lastError = nil
-                        self.lastAction = string.format("%s [%s] -> OK", tostring(rec.name), heat)
-                        self:broadcastCraftEvent(rec.name, heat)
-                        table.insert(finished, { heat = heat, recipe = rec.name })
+                        self.lastAction = string.format("%s [%s] -> OK", tostring(rec.name), def.label)
+                        self:broadcastCraftEvent(rec.name, def.heat, def.proc)
+                        table.insert(finished, { slot = slotKey, heat = def.heat, processType = def.proc, recipe = rec.name })
                     end
                 elseif (now - (job.startedAt or now)) > timeoutLimit then
-                    local warnMsg = string.format("Zaman asimi (%s Basin: %s) - Mixer RPM / Burner!", heat, tostring(rec.name))
+                    local machineHint = (def.proc == "compacting") and "Press RPM / Burner!" or "Mixer RPM / Burner!"
+                    local warnMsg = string.format("Zaman asimi (%s: %s) - %s", def.label, tostring(rec.name), machineHint)
                     job.timedOut = true
-                    self.warnings[heat] = warnMsg
+                    self.warnings[slotKey] = warnMsg
                     self.lastError = warnMsg
                     self.lastAction = warnMsg
-                    table.insert(timeouts, { heat = heat, recipe = rec.name, error = warnMsg })
+                    table.insert(timeouts, { slot = slotKey, heat = def.heat, recipe = rec.name, error = warnMsg })
                 end
             end
         end
@@ -1239,23 +1271,17 @@ function BasinCore:tryStartJobs(reservedMatchers)
     local fluidPool = {}
     for fk, fv in pairs(tankFluids) do fluidPool[fk] = fv end
 
-    local checkedMissingHeat = {}
-    local basinsCfg = self.cfg.basins or {}
+    local sortedRecipes = self:getSortedRecipes()
 
-    for _, rec in ipairs(self:getSortedRecipes()) do
-        local heat = rec.heatRequirement or "none"
-        if self.activeJobs[heat] == nil and not checkedMissingHeat[heat] then
-            local itemPlan, fluidPlan = matchPlanAgainstPools(self, rec, invPool, fluidPool)
-            if itemPlan and fluidPlan then
-                local basinName = basinsCfg[heat]
-                if type(basinName) ~= "string" or basinName == "" or not isPeriphPresent(basinName) then
-                    checkedMissingHeat[heat] = true
-                    local warnMsg = string.format("Eksik Basin (%s): %s kalibre edilmedi!", heat, tostring(rec.name))
-                    self.warnings[heat] = warnMsg
-                    self.lastError = warnMsg
-                    self.lastAction = warnMsg
-                    table.insert(missingWarnings, { heat = heat, recipe = rec.name, error = warnMsg })
-                else
+    -- Pass 1: Launch recipes whose target Mixer Basin or Press Basin IS calibrated & online
+    for _, rec in ipairs(sortedRecipes) do
+        local slotKey, cfgTblKey, proc, heat = slotForRecipe(rec)
+        if self.activeJobs[slotKey] == nil then
+            local targetTbl = self.cfg[cfgTblKey] or {}
+            local basinName = targetTbl[heat]
+            if type(basinName) == "string" and basinName ~= "" and isPeriphPresent(basinName) then
+                local itemPlan, fluidPlan = matchPlanAgainstPools(self, rec, invPool, fluidPool)
+                if itemPlan and fluidPlan then
                     local _, existingSlots, existingTotal = self:getInventoryCounts(basinName)
                     if existingTotal == 0 or next(existingSlots) == nil then
                         local pushedInputs = {}
@@ -1307,8 +1333,10 @@ function BasinCore:tryStartJobs(reservedMatchers)
                         end
 
                         if allPushed then
-                            self.activeJobs[heat] = {
+                            self.activeJobs[slotKey] = {
                                 recipe       = rec,
+                                slot         = slotKey,
+                                processType  = proc,
                                 heat         = heat,
                                 basinName    = basinName,
                                 phase        = "MIXING",
@@ -1316,12 +1344,35 @@ function BasinCore:tryStartJobs(reservedMatchers)
                                 pushedInputs = pushedInputs,
                                 timedOut     = false
                             }
-                            self.warnings[heat] = nil
+                            self.warnings[slotKey] = nil
                             self.lastError = nil
-                            self.lastAction = string.format("%s -> %s Basin", tostring(rec.name), heat)
-                            table.insert(started, { heat = heat, recipe = rec.name, basin = basinName })
+                            local kindLbl = (proc == "compacting") and "PressBasin" or "Basin"
+                            self.lastAction = string.format("%s -> %s %s", tostring(rec.name), heat, kindLbl)
+                            table.insert(started, { slot = slotKey, processType = proc, heat = heat, recipe = rec.name, basin = basinName })
                         end
                     end
+                end
+            end
+        end
+    end
+
+    -- Pass 2: Check remaining unconsumed ingredients for recipes missing a calibrated Basin
+    local checkedMissingSlot = {}
+    for _, rec in ipairs(sortedRecipes) do
+        local slotKey, cfgTblKey, proc, heat = slotForRecipe(rec)
+        if self.activeJobs[slotKey] == nil and not checkedMissingSlot[slotKey] then
+            local targetTbl = self.cfg[cfgTblKey] or {}
+            local basinName = targetTbl[heat]
+            if type(basinName) ~= "string" or basinName == "" or not isPeriphPresent(basinName) then
+                local itemPlan, fluidPlan = matchPlanAgainstPools(self, rec, invPool, fluidPool)
+                if itemPlan and fluidPlan then
+                    checkedMissingSlot[slotKey] = true
+                    local kindLbl = (proc == "compacting") and "Press Basin" or "Basin"
+                    local warnMsg = string.format("Eksik %s (%s): %s kalibre edilmedi!", kindLbl, heat, tostring(rec.name))
+                    self.warnings[slotKey] = warnMsg
+                    self.lastError = warnMsg
+                    self.lastAction = warnMsg
+                    table.insert(missingWarnings, { slot = slotKey, processType = proc, heat = heat, recipe = rec.name, error = warnMsg })
                 end
             end
         end
@@ -1441,10 +1492,10 @@ function BasinCore:buildTelemetryPacket(packetType)
     for _ in pairs(self.recipes) do recipeCount = recipeCount + 1 end
 
     local activeSummary = {}
-    for _, heat in ipairs(BasinCore.HEAT_LEVELS) do
-        local j = self.activeJobs[heat]
+    for _, def in ipairs(BasinCore.SLOT_DEFS) do
+        local j = self.activeJobs[def.slot]
         if j and j.recipe then
-            activeSummary[heat] = j.recipe.name
+            activeSummary[def.slot] = j.recipe.name
         end
     end
 
@@ -1468,10 +1519,11 @@ function BasinCore:buildTelemetryPacket(packetType)
     }
 end
 
-function BasinCore:buildCraftEventPacket(recipeName, heat)
+function BasinCore:buildCraftEventPacket(recipeName, heat, processType)
     local pkt = self:buildTelemetryPacket("CRAFT_EVENT")
     pkt.craftedRecipe = recipeName
     pkt.heat = heat
+    pkt.processType = processType or "mixing"
     return pkt
 end
 
@@ -1481,9 +1533,9 @@ function BasinCore:broadcastTelemetry()
     return ok == true
 end
 
-function BasinCore:broadcastCraftEvent(recipeName, heat)
+function BasinCore:broadcastCraftEvent(recipeName, heat, processType)
     if not (self:isBaseBusOpen() and rednet and rednet.broadcast) then return false end
-    local ok = pcall(rednet.broadcast, self:buildCraftEventPacket(recipeName, heat), BasinCore.BASE_BUS_PROTOCOL)
+    local ok = pcall(rednet.broadcast, self:buildCraftEventPacket(recipeName, heat, processType), BasinCore.BASE_BUS_PROTOCOL)
     return ok == true
 end
 
@@ -1625,9 +1677,12 @@ function BasinCore.runStandaloneTui(ui, context)
             { key = "inputName",     label = "Input Fici",     kind = "periph", listKey = "inventories" },
             { key = "inputTankName", label = "Input Tank",     kind = "periph", listKey = "fluidTanks", optional = true },
             { key = "ae2Name",       label = "AE2 Provider",   kind = "periph", listKey = "ae2Providers" },
-            { key = "none",          label = "Basin Normal",   kind = "periph", listKey = "basins", basin = true, optional = true },
-            { key = "heated",        label = "Basin Heated",   kind = "periph", listKey = "basins", basin = true, optional = true },
-            { key = "superheated",   label = "Basin Super",    kind = "periph", listKey = "basins", basin = true, optional = true },
+            { key = "none",          label = "MixerB Normal",  kind = "periph", listKey = "basins", basin = true, optional = true },
+            { key = "heated",        label = "MixerB Heated",  kind = "periph", listKey = "basins", basin = true, optional = true },
+            { key = "superheated",   label = "MixerB Super",   kind = "periph", listKey = "basins", basin = true, optional = true },
+            { key = "none",          label = "PressB Normal",  kind = "periph", listKey = "basins", pressBasin = true, optional = true },
+            { key = "heated",        label = "PressB Heated",  kind = "periph", listKey = "basins", pressBasin = true, optional = true },
+            { key = "superheated",   label = "PressB Super",   kind = "periph", listKey = "basins", pressBasin = true, optional = true },
             { key = "pollRate",      label = "Kontrol (sn)",   kind = "number", step = 0.05, min = 0.05, max = 2.0 },
             { key = "stepTimeout",   label = "Zaman Asim(sn)", kind = "number", step = 1.0,  min = 3.0,  max = 120.0 },
             { key = "rednetEnabled", label = "Base Bus",       kind = "bool" }
@@ -1635,10 +1690,13 @@ function BasinCore.runStandaloneTui(ui, context)
     end
 
     local function getFVal(f)
-        return f.basin and (core.cfg.basins and core.cfg.basins[f.key]) or core.cfg[f.key]
+        if f.basin then return core.cfg.basins and core.cfg.basins[f.key] end
+        if f.pressBasin then return core.cfg.pressBasins and core.cfg.pressBasins[f.key] end
+        return core.cfg[f.key]
     end
     local function setFVal(f, val)
         if f.basin then core.cfg.basins = core.cfg.basins or {}; core.cfg.basins[f.key] = val
+        elseif f.pressBasin then core.cfg.pressBasins = core.cfg.pressBasins or {}; core.cfg.pressBasins[f.key] = val
         else core.cfg[f.key] = val end
     end
     local function cycleOpt(cur, opts, dir)
@@ -1672,6 +1730,7 @@ function BasinCore.runStandaloneTui(ui, context)
 
     local function advanceBasinCal(matched)
         core.cfg.basins = core.cfg.basins or {}
+        core.cfg.pressBasins = core.cfg.pressBasins or {}
         if calStage == "BASIN_NONE" then
             if matched then core.cfg.basins.none = matched; core:saveConfig() end
             calStage = "BASIN_HEATED"
@@ -1680,7 +1739,16 @@ function BasinCore.runStandaloneTui(ui, context)
             calStage = "BASIN_SUPERHEATED"
         elseif calStage == "BASIN_SUPERHEATED" then
             if matched then core.cfg.basins.superheated = matched; core:saveConfig() end
-            finishBasinCal("3 Basin kalibrasyonu tamamlandi!")
+            calStage = "PRESS_BASIN_NONE"
+        elseif calStage == "PRESS_BASIN_NONE" then
+            if matched then core.cfg.pressBasins.none = matched; core:saveConfig() end
+            calStage = "PRESS_BASIN_HEATED"
+        elseif calStage == "PRESS_BASIN_HEATED" then
+            if matched then core.cfg.pressBasins.heated = matched; core:saveConfig() end
+            calStage = "PRESS_BASIN_SUPERHEATED"
+        elseif calStage == "PRESS_BASIN_SUPERHEATED" then
+            if matched then core.cfg.pressBasins.superheated = matched; core:saveConfig() end
+            finishBasinCal("Mixer + Press Basin kalibrasyonu tamamlandi!")
         end
     end
 
@@ -1714,17 +1782,20 @@ function BasinCore.runStandaloneTui(ui, context)
         for r = 3, math.max(3, h - 4) do writeAt(surf, divX, r, "|", colors.gray, colors.black) end
 
         local rows = {
-            { key = "none",        label = "NORMAL", ok = bStat.noneOk,        col = colors.white },
-            { key = "heated",      label = "HEATED", ok = bStat.heatedOk,      col = colors.orange },
-            { key = "superheated", label = "SUPER ", ok = bStat.superheatedOk, col = colors.cyan }
+            { key = "none",              label = "MIX-N ", ok = bStat.noneOk,             col = colors.white },
+            { key = "heated",            label = "MIX-H ", ok = bStat.heatedOk,           col = colors.orange },
+            { key = "superheated",       label = "MIX-S ", ok = bStat.superheatedOk,      col = colors.cyan },
+            { key = "press_none",        label = "PRS-N ", ok = bStat.pressNoneOk,        col = colors.lightGray },
+            { key = "press_heated",      label = "PRS-H ", ok = bStat.pressHeatedOk,      col = colors.orange },
+            { key = "press_superheated", label = "PRS-S ", ok = bStat.pressSuperheatedOk, col = colors.cyan }
         }
         for idx, info in ipairs(rows) do
-            local ry = 2 + (idx - 1) * 2 + 1
+            local ry = 2 + idx
             local jb = core.activeJobs[info.key]
-            local stTxt = jb and ("MIX:" .. tostring(jb.recipe.name)) or (info.ok and "HAZIR (BOS)" or "(Kalibre Degil)")
+            local stTxt = jb and tostring(jb.recipe.name) or (info.ok and "HAZIR" or "--")
             local stCol = jb and colors.yellow or (info.ok and colors.lime or colors.gray)
             writeAt(surf, 2, ry, info.label .. ":", info.col, colors.black)
-            writeAt(surf, 10, ry, stTxt:sub(1, leftW - 9), stCol, colors.black)
+            writeAt(surf, 9, ry, stTxt:sub(1, leftW - 8), stCol, colors.black)
         end
 
         local bTxt, bCol = formatBasinLine(bStat)
@@ -1740,7 +1811,8 @@ function BasinCore.runStandaloneTui(ui, context)
             if idx <= #recipes then
                 local rec = recipes[idx]
                 local isSel = (idx == selectedRecipeIdx)
-                local hTag = "[" .. tostring(rec.heatRequirement or "none"):sub(1, 1):upper() .. "]"
+                local pTag = (rec.processType == "compacting") and "P" or "M"
+                local hTag = "[" .. pTag .. ":" .. tostring(rec.heatRequirement or "none"):sub(1, 1):upper() .. "]"
                 local maxN = math.max(4, rightW - #hTag - 3)
                 local ln = string.format("%s%s %s", isSel and "> " or "  ", tostring(rec.name):sub(1, maxN), hTag)
                 writeAt(surf, rightX, 2 + row, ln, isSel and colors.black or colors.white, isSel and colors.lime or colors.black)
@@ -1767,17 +1839,22 @@ function BasinCore.runStandaloneTui(ui, context)
         clearLineAt(surf, 1, colors.blue)
         writeAt(surf, 2, 1, "3-BASIN DOKUN-ESLE KALIBRASYON SIHIRBAZI", colors.white, colors.blue)
         local bs = core.cfg.basins or {}
-        writeAt(surf, 2, 3, "Normal Basin     : " .. shortPeriphLabel(bs.none or "-", 26), bs.none and colors.lime or colors.gray, colors.black)
-        writeAt(surf, 2, 4, "Heated Basin     : " .. shortPeriphLabel(bs.heated or "-", 26), bs.heated and colors.orange or colors.gray, colors.black)
-        writeAt(surf, 2, 5, "Superheated Basin: " .. shortPeriphLabel(bs.superheated or "-", 26), bs.superheated and colors.cyan or colors.gray, colors.black)
-        writeAt(surf, 2, 7, string.rep("-", w - 2), colors.gray, colors.black)
-        if calStage == "BASIN_NONE" then
-            writeAt(surf, 2, 9, "ADIM 1/3: Normal (Isisiz) Basin icine 1 blok koyun", colors.yellow, colors.black)
-        elseif calStage == "BASIN_HEATED" then
-            writeAt(surf, 2, 9, "ADIM 2/3: Heated (Turuncu Burner) Basin'e 1 blok koyun", colors.orange, colors.black)
-        else
-            writeAt(surf, 2, 9, "ADIM 3/3: Superheated (Mavi Alev) Basin'e 1 blok koyun", colors.cyan, colors.black)
-        end
+        local pb = core.cfg.pressBasins or {}
+        writeAt(surf, 2, 3, string.format("Mixer N/H/S: %s / %s / %s",
+            shortPeriphLabel(bs.none or "-", 9), shortPeriphLabel(bs.heated or "-", 9), shortPeriphLabel(bs.superheated or "-", 9)):sub(1, w - 2), colors.lime, colors.black)
+        writeAt(surf, 2, 4, string.format("Press N/H/S: %s / %s / %s",
+            shortPeriphLabel(pb.none or "-", 9), shortPeriphLabel(pb.heated or "-", 9), shortPeriphLabel(pb.superheated or "-", 9)):sub(1, w - 2), colors.cyan, colors.black)
+        writeAt(surf, 2, 6, string.rep("-", w - 2), colors.gray, colors.black)
+        local calPrompts = {
+            BASIN_NONE              = { "ADIM 1/6: Mixer Normal Basin'e 1 blok koyun", colors.yellow },
+            BASIN_HEATED            = { "ADIM 2/6: Mixer Heated Basin'e 1 blok koyun", colors.orange },
+            BASIN_SUPERHEATED       = { "ADIM 3/6: Mixer Superheated Basin'e 1 blok koyun", colors.cyan },
+            PRESS_BASIN_NONE        = { "ADIM 4/6: Press Normal Basin'e 1 blok koyun", colors.yellow },
+            PRESS_BASIN_HEATED      = { "ADIM 5/6: Press Heated Basin'e 1 blok koyun", colors.orange },
+            PRESS_BASIN_SUPERHEATED = { "ADIM 6/6: Press Superheated Basin'e 1 blok koyun", colors.cyan }
+        }
+        local cp = calPrompts[calStage] or calPrompts.BASIN_NONE
+        writeAt(surf, 2, 8, cp[1], cp[2], colors.black)
         if calLastMsg ~= "" then writeAt(surf, 2, 12, calLastMsg:sub(1, w - 2), colors.lime, colors.black) end
         writeAt(surf, 2, 14, string.format("Agdaki Basin Sayisi: %d", #calBasins), colors.lightGray, colors.black)
         writeAt(surf, 2, h - 1, statusToast:sub(1, w - 2), colors.yellow, colors.black)
@@ -1823,6 +1900,8 @@ function BasinCore.runStandaloneTui(ui, context)
             tostring(settingsCursor), tostring(settingsEditing), settingsBuffer, calStage, calLastMsg,
             tostring(cachedStat.noneOk), tostring(cachedStat.heatedOk), tostring(cachedStat.superheatedOk),
             tostring(cachedStat.noneBusy), tostring(cachedStat.heatedBusy), tostring(cachedStat.superheatedBusy),
+            tostring(cachedStat.pressNoneOk), tostring(cachedStat.pressHeatedOk), tostring(cachedStat.pressSuperheatedOk),
+            tostring(cachedStat.pressNoneBusy), tostring(cachedStat.pressHeatedBusy), tostring(cachedStat.pressSuperheatedBusy),
             tostring(cachedStat.inputCount), tostring(cachedStat.tankOk)
         }, "|")
         if force or sig ~= lastTermSig then

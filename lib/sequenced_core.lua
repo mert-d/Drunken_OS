@@ -40,6 +40,11 @@ SequencedCore.DEFAULT_CONFIG = {
         heated      = nil,
         superheated = nil
     },
+    pressBasins   = {
+        none        = nil,
+        heated      = nil,
+        superheated = nil
+    },
     pollRate      = 0.15,
     stepTimeout   = 15.0,
     basinTimeout  = 20.0,
@@ -350,6 +355,11 @@ function SequencedCore.new(opts)
                 for bk, bv in pairs(v) do
                     self.cfg.basins[bk] = deepCopy(bv)
                 end
+            elseif k == "pressBasins" and type(v) == "table" then
+                self.cfg.pressBasins = deepCopy(SequencedCore.DEFAULT_CONFIG.pressBasins)
+                for pk, pv in pairs(v) do
+                    self.cfg.pressBasins[pk] = deepCopy(pv)
+                end
             else
                 self.cfg[k] = deepCopy(v)
             end
@@ -360,6 +370,7 @@ function SequencedCore.new(opts)
     self.cfg.stations.spouts = self.cfg.stations.spouts or {}
     self.cfg.stations.spoutLinks = self.cfg.stations.spoutLinks or {}
     self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
+    self.cfg.pressBasins = self.cfg.pressBasins or deepCopy(SequencedCore.DEFAULT_CONFIG.pressBasins)
 
     return self
 end
@@ -378,6 +389,11 @@ function SequencedCore:loadConfig()
                 for bk, bv in pairs(v) do
                     self.cfg.basins[bk] = deepCopy(bv)
                 end
+            elseif k == "pressBasins" and type(v) == "table" then
+                self.cfg.pressBasins = deepCopy(SequencedCore.DEFAULT_CONFIG.pressBasins)
+                for pk, pv in pairs(v) do
+                    self.cfg.pressBasins[pk] = deepCopy(pv)
+                end
             else
                 self.cfg[k] = deepCopy(v)
             end
@@ -387,6 +403,7 @@ function SequencedCore:loadConfig()
         self.cfg.stations.spouts = self.cfg.stations.spouts or {}
         self.cfg.stations.spoutLinks = self.cfg.stations.spoutLinks or {}
         self.cfg.basins = self.cfg.basins or deepCopy(SequencedCore.DEFAULT_CONFIG.basins)
+        self.cfg.pressBasins = self.cfg.pressBasins or deepCopy(SequencedCore.DEFAULT_CONFIG.pressBasins)
         return true
     end
     return false

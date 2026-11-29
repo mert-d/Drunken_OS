@@ -282,7 +282,7 @@ def is_fluid_ingredient_entry(entry):
     return entry.get("type") in ("fluid_stack", "neoforge:single", "neoforge:compound_fluid")
 
 
-def parse_basin_recipe(data, installed_mods=None):
+def parse_basin_recipe(data, installed_mods=None, process_type="mixing"):
     if not check_mod_conditions(data.get("neoforge:conditions") or data.get("conditions"), installed_mods):
         return None, "unmet_mod_condition"
 
@@ -367,6 +367,7 @@ def parse_basin_recipe(data, installed_mods=None):
     return {
         "name": humanize_item_id(primary_id),
         "result": primary_id,
+        "processType": process_type,
         "heatRequirement": heat_req,
         "totalCount": total_count,
         "ingredients": ingredients,
@@ -399,10 +400,11 @@ def process_raw_json(
             stats["skipped_unsupported_seq"].append((recipe_id, reason))
         else:
             stats["skipped_invalid_seq"].append((recipe_id, reason))
-    elif rtype == "create:mixing":
-        parsed, reason = parse_basin_recipe(data, installed_mods)
+    elif rtype in ("create:mixing", "create:compacting"):
+        proc_type = "compacting" if rtype == "create:compacting" else "mixing"
+        parsed, reason = parse_basin_recipe(data, installed_mods, proc_type)
         if parsed:
-            basin_raw[recipe_id] = parsed
+            basin_raw[f"{proc_type}::{recipe_id}"] = parsed
         elif reason in ("component_nbt_specific", "unmet_mod_condition"):
             stats["skipped_filtered_basin"].append((recipe_id, reason))
         else:
@@ -563,6 +565,7 @@ def format_lua_basin_db(db):
         rec = db[key]
         lines.append(f"  [{lua_quote(key)}] = {{")
         lines.append(f"    name = {lua_quote(rec['name'])},")
+        lines.append(f"    processType = {lua_quote(rec.get('processType', 'mixing'))},")
         lines.append(f"    heatRequirement = {lua_quote(rec['heatRequirement'])},")
         lines.append(f"    totalCount = {int(rec['totalCount'])},")
 

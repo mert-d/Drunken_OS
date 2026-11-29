@@ -633,6 +633,85 @@ local okAll, errAll = pcall(function()
         assert_true(allListed["lib/basin_core.lua"], "Manifest lists lib/basin_core.lua")
         assert_true(allListed["data/basin_recipes_default.db"], "Manifest lists data/basin_recipes_default.db")
     end
+
+    -- 6. test_press_basin_compacting_heated_and_superheated
+    do
+        print("[6] test_press_basin_compacting_heated_and_superheated")
+        local env = createBasinEnv()
+        env.makeContainer("create:basin_3", { "create:basin", "inventory", "fluid_storage" }, {}, {}, 9)
+        env.makeContainer("create:basin_4", { "create:basin", "inventory", "fluid_storage" }, {}, {}, 9)
+        env.makeContainer("create:basin_5", { "create:basin", "inventory", "fluid_storage" }, {}, {}, 9)
+
+        env.itemTags["minecraft:egg"]        = { ["c:eggs"] = true }
+        env.itemTags["minecraft:iron_ingot"] = { ["c:ingots/iron"] = true }
+        env.itemTags["minecraft:coal"]       = { ["minecraft:coals"] = true }
+        env.itemTags["minecraft:stone"]      = { ["c:stones"] = true }
+
+        package.loaded["lib.basin_core"] = nil
+        local BasinCore = require("lib.basin_core")
+        local core = BasinCore.new({
+            autoLoad = true,
+            config = {
+                nodeId = "BASIN-PRESS-MIX",
+                inputName = "sophisticatedstorage:barrel_0",
+                ae2Name = "extendedae:ex_pattern_provider_0",
+                basins = {
+                    heated = "create:basin_1"
+                },
+                pressBasins = {
+                    none        = "create:basin_3",
+                    heated      = "create:basin_4",
+                    superheated = "create:basin_5"
+                }
+            }
+        })
+        assert_true(core.autoImportedDefaultCount >= 120, "Default DB includes mixing + compacting (" .. tostring(core.autoImportedDefaultCount) .. ")")
+
+        local inputBarrel = env.periphs["sophisticatedstorage:barrel_0"]
+        local ae2 = env.periphs["extendedae:ex_pattern_provider_0"]
+
+        -- Drop ingredients for ALL 4 recipes at once:
+        -- 1) Heated Mixer Basin: Brass Ingot (copper + zinc)
+        -- 2) Normal Press Basin: Blaze Cake Base (egg + sugar + cinder_flour)
+        -- 3) Heated Press Basin: Cast Iron Ingot (iron_ingot + coal)
+        -- 4) Superheated Press Basin: Blank Circuit (stone + redstone + iron_ingot + quartz -> 4x blank_circuit)
+        inputBarrel._slots[1]  = { name = "minecraft:copper_ingot", count = 1 }
+        inputBarrel._slots[2]  = { name = "create:zinc_ingot",      count = 1 }
+        inputBarrel._slots[3]  = { name = "minecraft:egg",          count = 1 }
+        inputBarrel._slots[4]  = { name = "minecraft:sugar",        count = 1 }
+        inputBarrel._slots[5]  = { name = "create:cinder_flour",    count = 1 }
+        inputBarrel._slots[6]  = { name = "minecraft:iron_ingot",   count = 2 }
+        inputBarrel._slots[7]  = { name = "minecraft:coal",         count = 1 }
+        inputBarrel._slots[8]  = { name = "minecraft:stone",        count = 1 }
+        inputBarrel._slots[9]  = { name = "minecraft:redstone",     count = 1 }
+        inputBarrel._slots[10] = { name = "minecraft:quartz",       count = 1 }
+
+        local r1 = core:step()
+        assert_eq(r1.action, "STARTED", "Started Mixer + 3 Press Basins in parallel")
+        assert_eq(core:countActiveJobs(), 4, "4 parallel Basin jobs active (1 Mixer + 3 Press)")
+        assert_true(core.activeJobs.heated ~= nil, "Mixer heated Basin active (Brass Ingot)")
+        assert_true(core.activeJobs.press_none ~= nil, "Press normal Basin active (Blaze Cake Base)")
+        assert_true(core.activeJobs.press_heated ~= nil, "Press heated Basin active (Cast Iron Ingot)")
+        assert_true(core.activeJobs.press_superheated ~= nil, "Press superheated Basin active (Blank Circuit)")
+
+        -- Complete all 4 basins
+        env.periphs["create:basin_1"]._slots = { [1] = { name = "create:brass_ingot", count = 2 } }
+        env.periphs["create:basin_3"]._slots = { [1] = { name = "create:blaze_cake_base", count = 1 } }
+        env.periphs["create:basin_4"]._slots = { [1] = { name = "createbigcannons:cast_iron_ingot", count = 1 } }
+        env.periphs["create:basin_5"]._slots = { [1] = { name = "create_new_age:blank_circuit", count = 4 } }
+
+        local r2 = core:step()
+        assert_eq(r2.action, "FINISHED", "All 4 Mixer & Press Basin jobs finished")
+        assert_eq(core.totalCrafted, 4, "totalCrafted == 4")
+        assert_eq(core:countActiveJobs(), 0, "All activeJobs cleared")
+
+        local ae2Counts = {}
+        for _, it in pairs(ae2.list()) do ae2Counts[it.name] = (ae2Counts[it.name] or 0) + it.count end
+        assert_eq(ae2Counts["create:brass_ingot"], 2, "2x Brass Ingot returned to AE2")
+        assert_eq(ae2Counts["create:blaze_cake_base"], 1, "1x Blaze Cake Base returned to AE2")
+        assert_eq(ae2Counts["createbigcannons:cast_iron_ingot"], 1, "1x Cast Iron Ingot returned to AE2")
+        assert_eq(ae2Counts["create_new_age:blank_circuit"], 4, "4x Blank Circuit returned to AE2")
+    end
 end)
 
 restoreGlobals()

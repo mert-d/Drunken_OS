@@ -1080,7 +1080,7 @@ local function formatSeqStepLabel(stepObj)
 end
 
 local function formatBasinSummaryToken(ok, busy)
-    if busy then return "MIX" end
+    if busy then return "MX" end
     if ok then return "OK" end
     return "--"
 end
@@ -1090,11 +1090,21 @@ local function formatBasinLine(bStat)
     local nTok = formatBasinSummaryToken(bStat.noneOk, bStat.noneBusy)
     local hTok = formatBasinSummaryToken(bStat.heatedOk, bStat.heatedBusy)
     local sTok = formatBasinSummaryToken(bStat.superheatedOk, bStat.superheatedBusy)
-    local txt = string.format("B:N/H/S : %s/%s/%s%s", nTok, hTok, sTok, bStat.tankOk and " +T" or "")
+    local txt
+    if bStat.anyPressConfigured then
+        local pn = bStat.pressNoneBusy and "PR" or (bStat.pressNoneOk and "OK" or "--")
+        local ph = bStat.pressHeatedBusy and "PR" or (bStat.pressHeatedOk and "OK" or "--")
+        local ps = bStat.pressSuperheatedBusy and "PR" or (bStat.pressSuperheatedOk and "OK" or "--")
+        txt = string.format("M:%s/%s/%s P:%s/%s/%s", nTok, hTok, sTok, pn, ph, ps)
+    else
+        txt = string.format("B:N/H/S : %s/%s/%s%s", nTok, hTok, sTok, bStat.tankOk and " +T" or "")
+    end
     local col = colors.lightGray
-    if bStat.noneBusy or bStat.heatedBusy or bStat.superheatedBusy then
+    if bStat.noneBusy or bStat.heatedBusy or bStat.superheatedBusy
+        or bStat.pressNoneBusy or bStat.pressHeatedBusy or bStat.pressSuperheatedBusy then
         col = colors.yellow
-    elseif bStat.noneOk or bStat.heatedOk or bStat.superheatedOk then
+    elseif bStat.noneOk or bStat.heatedOk or bStat.superheatedOk
+        or bStat.pressNoneOk or bStat.pressHeatedOk or bStat.pressSuperheatedOk then
         col = colors.lime
     end
     return txt, col
@@ -1205,12 +1215,15 @@ local function runSequenced(context)
             { key = "sawDepot",          label = "Saw Depot",      kind = "periph", listKey = "depots",      station = true, optional = true },
             { key = "dynamicSpout",      label = "Dinamik Spout",  kind = "periph", listKey = "spouts",      station = true, optional = true },
             { key = "dynamicSpoutDepot", label = "Dinamik SptDpt", kind = "periph", listKey = "depots",      station = true, optional = true },
-            { key = "none",          label = "Basin Normal",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
-            { key = "heated",        label = "Basin Heated",   kind = "periph", listKey = "basins",      basin = true,   optional = true },
-            { key = "superheated",   label = "Basin Super",    kind = "periph", listKey = "basins",      basin = true,   optional = true },
-            { key = "pollRate",      label = "Kontrol (sn)",   kind = "number", step = 0.05, min = 0.05, max = 2.0 },
-            { key = "stepTimeout",   label = "Zaman Asim(sn)", kind = "number", step = 1.0,  min = 3.0,  max = 120.0 },
-            { key = "rednetEnabled", label = "Base Bus",       kind = "bool" }
+            { key = "none",              label = "MixerB Normal",  kind = "periph", listKey = "basins",      basin = true,      optional = true },
+            { key = "heated",            label = "MixerB Heated",  kind = "periph", listKey = "basins",      basin = true,      optional = true },
+            { key = "superheated",       label = "MixerB Super",   kind = "periph", listKey = "basins",      basin = true,      optional = true },
+            { key = "none",              label = "PressB Normal",  kind = "periph", listKey = "basins",      pressBasin = true, optional = true },
+            { key = "heated",            label = "PressB Heated",  kind = "periph", listKey = "basins",      pressBasin = true, optional = true },
+            { key = "superheated",       label = "PressB Super",   kind = "periph", listKey = "basins",      pressBasin = true, optional = true },
+            { key = "pollRate",          label = "Kontrol (sn)",   kind = "number", step = 0.05, min = 0.05, max = 2.0 },
+            { key = "stepTimeout",       label = "Zaman Asim(sn)", kind = "number", step = 1.0,  min = 3.0,  max = 120.0 },
+            { key = "rednetEnabled",     label = "Base Bus",       kind = "bool" }
         }
     end
 
@@ -1219,6 +1232,8 @@ local function runSequenced(context)
             return core.cfg.stations and core.cfg.stations[f.key]
         elseif f.basin then
             return core.cfg.basins and core.cfg.basins[f.key]
+        elseif f.pressBasin then
+            return core.cfg.pressBasins and core.cfg.pressBasins[f.key]
         end
         return core.cfg[f.key]
     end
@@ -1230,6 +1245,9 @@ local function runSequenced(context)
         elseif f.basin then
             core.cfg.basins = core.cfg.basins or {}
             core.cfg.basins[f.key] = val
+        elseif f.pressBasin then
+            core.cfg.pressBasins = core.cfg.pressBasins or {}
+            core.cfg.pressBasins[f.key] = val
         else
             core.cfg[f.key] = val
         end
@@ -1353,13 +1371,13 @@ local function runSequenced(context)
             writeAt(surf, 2, 6, formatSeqStepLabel(rec.sequence[job.stepIdx]):sub(1, leftW - 1), colors.cyan, colors.black)
         elseif basinCore and basinCore:countActiveJobs() > 0 then
             local activeLabels = {}
-            for _, hKey in ipairs({ "none", "heated", "superheated" }) do
-                local bj = basinCore.activeJobs[hKey]
+            for _, def in ipairs(BasinMod and BasinMod.SLOT_DEFS or {}) do
+                local bj = basinCore.activeJobs[def.slot]
                 if bj and bj.recipe then
-                    table.insert(activeLabels, hKey:sub(1, 1):upper() .. ":" .. bj.recipe.name)
+                    table.insert(activeLabels, def.label:sub(1, 5) .. ":" .. bj.recipe.name)
                 end
             end
-            writeAt(surf, 2, 3, "Basin Mixing Aktif:", colors.yellow, colors.black)
+            writeAt(surf, 2, 3, "Basin Aktif Isler:", colors.yellow, colors.black)
             writeAt(surf, 2, 4, (activeLabels[1] or ""):sub(1, leftW - 1), colors.lime, colors.black)
             if activeLabels[2] then
                 writeAt(surf, 2, 5, activeLabels[2]:sub(1, leftW - 1), colors.cyan, colors.black)
@@ -1457,17 +1475,21 @@ local function runSequenced(context)
         end
         table.sort(spoutList)
         writeAt(surf, 2, 5, ("Spoutlar      : " .. (#spoutList > 0 and table.concat(spoutList, ", ") or "(Yok)")):sub(1, w - 2), colors.cyan, colors.black)
-        writeAt(surf, 2, 6, string.format("Basin N/H/S   : %s / %s / %s",
-            shortPeriphLabel(bs.none or "-", 9), shortPeriphLabel(bs.heated or "-", 9), shortPeriphLabel(bs.superheated or "-", 9)):sub(1, w - 2),
+        local pb = core.cfg.pressBasins or {}
+        writeAt(surf, 2, 6, string.format("MixerB N/H/S  : %s / %s / %s",
+            shortPeriphLabel(bs.none or "-", 8), shortPeriphLabel(bs.heated or "-", 8), shortPeriphLabel(bs.superheated or "-", 8)):sub(1, w - 2),
             (bs.none or bs.heated or bs.superheated) and colors.lime or colors.gray, colors.black)
+        writeAt(surf, 2, 7, string.format("PressB N/H/S  : %s / %s / %s",
+            shortPeriphLabel(pb.none or "-", 8), shortPeriphLabel(pb.heated or "-", 8), shortPeriphLabel(pb.superheated or "-", 8)):sub(1, w - 2),
+            (pb.none or pb.heated or pb.superheated) and colors.cyan or colors.gray, colors.black)
 
         writeAt(surf, 2, 8, string.rep("-", w - 2), colors.gray, colors.black)
         if calStage == "DEPLOYER_DEPOT" then
-            writeAt(surf, 2, 9, "ADIM 1/7: Deployer altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 1/10: Deployer altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "PRESS_DEPOT" then
-            writeAt(surf, 2, 9, "ADIM 2/7: Press altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 2/10: Depot ustu Press Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "SAW_DEPOT" then
-            writeAt(surf, 2, 9, "ADIM 3/7: Saw altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 3/10: Saw altindaki Depot'a 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "SPOUT_AUTO" then
             local se = calSpoutEntries[calSpoutIdx]
             if se then
@@ -1481,18 +1503,24 @@ local function runSequenced(context)
                 end
             end
         elseif calStage == "SPOUT_FLUID" then
-            writeAt(surf, 2, 9, "ADIM 4/7: Modemsiz Spout Sivi ID (Gecmek: bos Enter):", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 4/10: Modemsiz Spout Sivi ID (Gecmek: bos Enter):", colors.yellow, colors.black)
             clearLineAt(surf, 10, colors.gray)
             writeAt(surf, 2, 10, ("> " .. calFluidInput .. "_"):sub(1, w - 2), colors.white, colors.gray)
             writeAt(surf, 2, 11, "Ornek: minecraft:lava (Bossa Basin adimina gecer)", colors.lightGray, colors.black)
         elseif calStage == "SPOUT_DEPOT" then
             writeAt(surf, 2, 9, ("SIVI [" .. calFluidInput .. "] Spout Depot'a 1 blok koyun"):sub(1, w - 2), colors.yellow, colors.black)
         elseif calStage == "BASIN_NONE" then
-            writeAt(surf, 2, 9, "ADIM 5/7: Normal (Isisiz) Basin icine 1 blok koyun", colors.yellow, colors.black)
+            writeAt(surf, 2, 9, "ADIM 5/10: Mixer Normal Basin icine 1 blok koyun", colors.yellow, colors.black)
         elseif calStage == "BASIN_HEATED" then
-            writeAt(surf, 2, 9, "ADIM 6/7: Heated (Turuncu Burner) Basin'e 1 blok koyun", colors.orange, colors.black)
+            writeAt(surf, 2, 9, "ADIM 6/10: Mixer Heated Basin'e 1 blok koyun", colors.orange, colors.black)
         elseif calStage == "BASIN_SUPERHEATED" then
-            writeAt(surf, 2, 9, "ADIM 7/7: Superheated (Mavi Alev) Basin'e 1 blok koyun", colors.cyan, colors.black)
+            writeAt(surf, 2, 9, "ADIM 7/10: Mixer Superheated Basin'e 1 blok koyun", colors.cyan, colors.black)
+        elseif calStage == "PRESS_BASIN_NONE" then
+            writeAt(surf, 2, 9, "ADIM 8/10: Press Normal Basin icine 1 blok koyun", colors.yellow, colors.black)
+        elseif calStage == "PRESS_BASIN_HEATED" then
+            writeAt(surf, 2, 9, "ADIM 9/10: Press Heated Basin'e 1 blok koyun", colors.orange, colors.black)
+        elseif calStage == "PRESS_BASIN_SUPERHEATED" then
+            writeAt(surf, 2, 9, "ADIM 10/10: Press Superheated Basin'e 1 blok koyun", colors.cyan, colors.black)
         end
 
         if calLastMsg ~= "" then
@@ -1577,6 +1605,8 @@ local function runSequenced(context)
             tostring(sStat.baseBusOpen),
             tostring(bStat and bStat.noneOk), tostring(bStat and bStat.heatedOk), tostring(bStat and bStat.superheatedOk),
             tostring(bStat and bStat.noneBusy), tostring(bStat and bStat.heatedBusy), tostring(bStat and bStat.superheatedBusy),
+            tostring(bStat and bStat.pressNoneOk), tostring(bStat and bStat.pressHeatedOk), tostring(bStat and bStat.pressSuperheatedOk),
+            tostring(bStat and bStat.pressNoneBusy), tostring(bStat and bStat.pressHeatedBusy), tostring(bStat and bStat.pressSuperheatedBusy),
             tostring(bStat and bStat.tankOk),
             tostring(#recipes)
         }
@@ -1584,10 +1614,10 @@ local function runSequenced(context)
             parts[#parts + 1] = tostring(job.recipe.name)
             parts[#parts + 1] = tostring(job.loop) .. ":" .. tostring(job.stepIdx) .. ":" .. tostring(job.state)
         end
-        if basinCore then
-            for _, hk in ipairs({ "none", "heated", "superheated" }) do
-                local bj = basinCore.activeJobs[hk]
-                parts[#parts + 1] = bj and bj.recipe and (hk .. "=" .. tostring(bj.recipe.name)) or ""
+        if basinCore and BasinMod then
+            for _, def in ipairs(BasinMod.SLOT_DEFS) do
+                local bj = basinCore.activeJobs[def.slot]
+                parts[#parts + 1] = bj and bj.recipe and (def.slot .. "=" .. tostring(bj.recipe.name)) or ""
             end
         end
         if includeTerm then
@@ -1608,13 +1638,15 @@ local function runSequenced(context)
         elseif uiMode == "CALIBRATE" then
             local st = core.cfg.stations or {}
             local bs = core.cfg.basins or {}
+            local pb = core.cfg.pressBasins or {}
             local parts = {
                 "SEQ_CAL", calStage, calFluidInput, calLastMsg, statusToast,
                 tostring(#calDepots), tostring(#calBasins), tostring(calSpoutIdx), tostring(calForceDynamic),
                 tostring(st.deployer), tostring(st.deployerDepot),
                 tostring(st.pressDepot), tostring(st.sawDepot),
                 tostring(st.dynamicSpout), tostring(st.dynamicSpoutDepot),
-                tostring(bs.none), tostring(bs.heated), tostring(bs.superheated)
+                tostring(bs.none), tostring(bs.heated), tostring(bs.superheated),
+                tostring(pb.none), tostring(pb.heated), tostring(pb.superheated)
             }
             for k, v in pairs(st.spouts or {}) do
                 parts[#parts + 1] = tostring(k) .. "=" .. tostring(v)
@@ -1678,6 +1710,7 @@ local function runSequenced(context)
 
     local function isBasinCalStage(stg)
         return stg == "BASIN_NONE" or stg == "BASIN_HEATED" or stg == "BASIN_SUPERHEATED"
+            or stg == "PRESS_BASIN_NONE" or stg == "PRESS_BASIN_HEATED" or stg == "PRESS_BASIN_SUPERHEATED"
     end
 
     local function enterPostSpoutStage()
@@ -1757,7 +1790,19 @@ local function runSequenced(context)
             calStage = "BASIN_SUPERHEATED"
         elseif calStage == "BASIN_SUPERHEATED" then
             if matchedPeriph then core.cfg.basins.superheated = matchedPeriph; core:saveConfig() end
-            finishSeqCalibration("Sequenced + Spout + Basin kalibrasyonu tamamlandi!")
+            calStage = "PRESS_BASIN_NONE"
+        elseif calStage == "PRESS_BASIN_NONE" then
+            core.cfg.pressBasins = core.cfg.pressBasins or {}
+            if matchedPeriph then core.cfg.pressBasins.none = matchedPeriph; core:saveConfig() end
+            calStage = "PRESS_BASIN_HEATED"
+        elseif calStage == "PRESS_BASIN_HEATED" then
+            core.cfg.pressBasins = core.cfg.pressBasins or {}
+            if matchedPeriph then core.cfg.pressBasins.heated = matchedPeriph; core:saveConfig() end
+            calStage = "PRESS_BASIN_SUPERHEATED"
+        elseif calStage == "PRESS_BASIN_SUPERHEATED" then
+            core.cfg.pressBasins = core.cfg.pressBasins or {}
+            if matchedPeriph then core.cfg.pressBasins.superheated = matchedPeriph; core:saveConfig() end
+            finishSeqCalibration("Sequenced + Mixer/Press Basin kalibrasyonu tamamlandi!")
         end
     end
 
