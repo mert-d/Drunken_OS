@@ -75,8 +75,13 @@ local lastKioskSig = nil
 local lastKitchenMonSig = nil
 local kitchenMonBuf = nil
 local kitchenMonNameCache = nil
+local kitchenMonScaleCache = nil
 local kioskMonBuf = nil
 local kioskMonNameCache = nil
+local kioskMonScaleCache = nil
+local kioskNotice = nil
+local kioskNoticeErr = false
+local kioskNoticeUntil = 0
 
 local logLines = {}
 local logBuffer = {}
@@ -372,10 +377,12 @@ end
 local function getKitchenMonitorName()
     local name = kitchen.cfg.kitchenMonitor
     if type(name) == "string" and name ~= "" and peripheral.isPresent(name) then
-        if name ~= kitchenMonNameCache then
+        local scale = tonumber(kitchen.cfg.kitchenMonScale) or 1.0
+        if name ~= kitchenMonNameCache or scale ~= kitchenMonScaleCache then
             kitchenMonNameCache = name
+            kitchenMonScaleCache = scale
             kitchenMonBuf = nil
-            pcall(peripheral.call, name, "setTextScale", 0.5)
+            pcall(peripheral.call, name, "setTextScale", scale)
         end
         return name
     end
@@ -394,10 +401,12 @@ local function getCustomerMonitorName()
         name = disc.monitors[1]
     end
     if type(name) == "string" and name ~= "" and peripheral.isPresent(name) then
-        if name ~= kioskMonNameCache then
+        local scale = tonumber(kitchen.cfg.customerMonScale) or 0.5
+        if name ~= kioskMonNameCache or scale ~= kioskMonScaleCache then
             kioskMonNameCache = name
+            kioskMonScaleCache = scale
             kioskMonBuf = nil
-            pcall(peripheral.call, name, "setTextScale", 0.5)
+            pcall(peripheral.call, name, "setTextScale", scale)
         end
         return name
     end
@@ -430,6 +439,9 @@ local function drawCustomerMonitor(force)
         if e.type == "item" then table.insert(items, e) end
     end
 
+    local nowClk = os.clock and os.clock() or 0
+    local activeNotice = (kioskNotice and nowClk < kioskNoticeUntil) and ((kioskNoticeErr and "E:" or "OK:") .. kioskNotice) or ""
+
     local orderStates = {}
     for i = 1, math.min(5, #orderHistory) do
         local o = activeOrders[orderHistory[i]]
@@ -438,7 +450,8 @@ local function drawCustomerMonitor(force)
     local kioskSig = table.concat({
         monName, tostring(mw), tostring(mh), tostring(kioskPage),
         tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
-        tostring(#items), table.concat(orderStates, ",")
+        tostring(kitchen.cfg.customerMonScale or 0.5),
+        tostring(#items), table.concat(orderStates, ","), activeNotice
     }, "|")
     if not force and kioskSig == lastKioskSig then
         return
@@ -451,17 +464,27 @@ local function drawCustomerMonitor(force)
     target.clear()
     kioskHitMap = {}
 
-    -- Header
+    -- Row 1: Header with right-aligned badge
+    local badge = kitchen.cfg.freeMode and "[UCRETSIZ]" or "[MENU]"
     target.setBackgroundColor(colors.blue)
     target.setTextColor(colors.white)
     target.setCursorPos(1, 1)
-    target.write(padRight(" [*] " .. (kitchen.cfg.restaurantName or "DRUNKEN BITES KIOSK"), mw))
+    target.write(string.rep(" ", mw))
+    target.setCursorPos(2, 1)
+    local hdrTitle = tostring(kitchen.cfg.restaurantName or "DRUNKEN BITES")
+    target.write(hdrTitle:sub(1, math.max(8, mw - #badge - 3)))
+    if mw > #badge + 2 then
+        target.setCursorPos(mw - #badge, 1)
+        target.write(badge)
+    end
 
+    -- Row 2: Subheader
     target.setBackgroundColor(colors.gray)
+    target.setTextColor(colors.lightGray)
     target.setCursorPos(1, 2)
     local subHdr = kitchen.cfg.freeMode
-        and " Dokunmatik Siparis Aktif (Yemek Teslimat Ficisina Gelir)"
-        or " Drunken Bites Uygulamasindan Siparis Verin | Canli Pano"
+        and " Dokunmatik Siparis -> Teslimat Ficisi"
+        or " Drunken Bites Uygulamasindan Siparis Verin"
     target.write(padRight(subHdr, mw))
 
     local readyHeight = math.min(5, math.max(3, math.floor(mh * 0.28)))
@@ -472,61 +495,111 @@ local function drawCustomerMonitor(force)
     if kioskPage > totalPages then kioskPage = totalPages end
     if kioskPage < 1 then kioskPage = 1 end
 
+    -- Row 3: Section Title & Page
+    local pageStr = string.format("Sayfa %d/%d", kioskPage, totalPages)
     target.setBackgroundColor(colors.black)
     target.setTextColor(colors.yellow)
     target.setCursorPos(2, 3)
-    target.write(string.format("MENU (%d/%d)", kioskPage, totalPages))
+    target.write("MENU")
+    if mw > #pageStr + 8 then
+        target.setCursorPos(mw - #pageStr, 3)
+        target.setTextColor(colors.lightGray)
+        target.write(pageStr)
+    end
 
+    -- Menu Rows
     local startIdx = (kioskPage - 1) * perPage + 1
     for row = 0, perPage - 1 do
         local it = items[startIdx + row]
         local y = listStart + row
         if it and y <= listEnd then
-            target.setCursorPos(2, y)
-            target.setBackgroundColor(row % 2 == 0 and colors.black or colors.gray)
-            local priceTag = kitchen.cfg.freeMode and "UCRETSIZ" or ("$" .. tostring(it.price))
-            local btn = kitchen.cfg.freeMode and " [SIPARIS]" or ""
-            local maxName = math.max(8, mw - #priceTag - #btn - 5)
-            local line = string.format(" %s %s%s", padRight(it.name, maxName), priceTag, btn)
-            target.setTextColor(colors.white)
-            target.write(padRight(line, mw - 2))
+            local rowBg = (row % 2 == 0) and colors.black or colors.gray
+            target.setBackgroundColor(rowBg)
+            target.setCursorPos(1, y)
+            target.write(string.rep(" ", mw))
+
             if kitchen.cfg.freeMode then
+                local btn = "[SIPARIS]"
+                local maxName = math.max(8, mw - #btn - 4)
+                target.setCursorPos(2, y)
+                target.setTextColor(colors.white)
+                target.write(padRight(it.name, maxName))
+                target.setCursorPos(math.max(2, mw - #btn), y)
+                target.setBackgroundColor(colors.green)
+                target.setTextColor(colors.white)
+                target.write(btn)
                 table.insert(kioskHitMap, { y = y, action = "order", recipeKey = it.id, name = it.name })
+            else
+                local priceTag = "$" .. tostring(it.price)
+                local maxName = math.max(8, mw - #priceTag - 4)
+                target.setCursorPos(2, y)
+                target.setTextColor(colors.white)
+                target.write(padRight(it.name, maxName))
+                target.setCursorPos(math.max(2, mw - #priceTag), y)
+                target.setTextColor(colors.yellow)
+                target.write(priceTag)
             end
         end
     end
 
-    -- Pagination Bar
+    -- Pagination Bar (dynamically positioned so nothing clips)
     local navY = listEnd + 1
     target.setBackgroundColor(colors.lightGray)
     target.setTextColor(colors.black)
     target.setCursorPos(1, navY)
-    target.write(padRight("  [< ONCEKI SAYFA]                  [SONRAKI SAYFA >]", mw))
+    target.write(string.rep(" ", mw))
+    local leftBtn = "[< ONCEKI]"
+    local rightBtn = "[SONRAKI >]"
+    target.setCursorPos(2, navY)
+    target.write(leftBtn)
+    if mw > #leftBtn + #rightBtn + 4 then
+        target.setCursorPos(mw - #rightBtn, navY)
+        target.write(rightBtn)
+    end
+    local midPage = string.format("%d/%d", kioskPage, totalPages)
+    if mw > #leftBtn + #rightBtn + #midPage + 6 then
+        target.setCursorPos(math.floor((mw - #midPage) / 2) + 1, navY)
+        target.write(midPage)
+    end
     table.insert(kioskHitMap, { y = navY, xMax = math.floor(mw / 2), action = "prev" })
     table.insert(kioskHitMap, { y = navY, xMin = math.floor(mw / 2) + 1, action = "next" })
 
-    -- Live Order Status Footer
+    -- Feedback / Live Order Status Footer
     local boardY = navY + 1
     target.setBackgroundColor(colors.black)
-    target.setTextColor(colors.cyan)
+    target.setCursorPos(1, boardY)
+    target.write(string.rep(" ", mw))
     target.setCursorPos(2, boardY)
-    target.write("CANLI SIPARIS DURUMU (Teslimat Ficisi):")
+    if activeNotice ~= "" then
+        target.setTextColor(kioskNoticeErr and colors.red or colors.lime)
+        target.write(padRight(kioskNotice, mw - 2))
+    else
+        target.setTextColor(colors.cyan)
+        target.write(padRight("CANLI SIPARIS DURUMU (Teslimat Ficisi):", mw - 2))
+    end
 
     local rowY = boardY + 1
+    local shownAny = false
     for _, oid in ipairs(orderHistory) do
         if rowY > mh then break end
         local o = activeOrders[oid]
         if o then
+            shownAny = true
             target.setCursorPos(2, rowY)
             if o.state == "DELIVERED" then
                 target.setTextColor(colors.lime)
-                target.write(padRight(string.format("%s - %s : HAZIR! (Ficidan Aliniz)", o.id, o.customer), mw - 2))
+                target.write(padRight(string.format("#%s %s -> HAZIR! (Ficidan Al)", o.id:sub(5, 7), o.customer), mw - 2))
             else
                 target.setTextColor(colors.yellow)
-                target.write(padRight(string.format("%s - %s : HAZIRLANIYOR...", o.id, o.customer), mw - 2))
+                target.write(padRight(string.format("#%s %s -> HAZIRLANIYOR...", o.id:sub(5, 7), o.customer), mw - 2))
             end
             rowY = rowY + 1
         end
+    end
+    if not shownAny and rowY <= mh then
+        target.setCursorPos(2, rowY)
+        target.setTextColor(colors.lightGray)
+        target.write(padRight("(Siparis vermek icin yukaridaki yemege dokunun)", mw - 2))
     end
 
     if isBuf then target.setVisible(true) end
@@ -554,6 +627,7 @@ local function drawKitchenMonitor(force, st)
     local kdsSig = table.concat({
         monName, tostring(mw), tostring(mh),
         tostring(kitchen.paused), tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
+        tostring(kitchen.cfg.kitchenMonScale or 1.0),
         tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk),
         stJobStr(kitchen.stationJobs.cooking_pot),
         stJobStr(kitchen.stationJobs.cutting_board),
@@ -590,26 +664,24 @@ local function drawKitchenMonitor(force, st)
         target.write(badge)
     end
 
-    -- Row 2: Summary Stats Bar
+    -- Row 2: Compact Summary Stats Bar
     target.setBackgroundColor(colors.gray)
     target.setTextColor(colors.white)
     target.setCursorPos(1, 2)
-    local statLine = string.format(" Sip:%d | AE2:%d | Kuyruk:%d | In:%d | Must:%d | ME:%s | AE2P:%s",
+    local statLine = string.format(" Sip:%d | AE2:%d | Kyr:%d | ME:%s | AE2P:%s",
         kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks,
-        st.inputCount, st.customerCount, st.meBridgeOk and "OK" or "YOK", st.ae2Ok and "OK" or "YOK")
+        st.meBridgeOk and "OK" or "YOK", st.ae2Ok and "OK" or "YOK")
     target.write(padRight(statLine, mw))
 
-    -- Rows 4..6: Station Status
-    target.setBackgroundColor(colors.black)
-    target.setTextColor(colors.yellow)
-    target.setCursorPos(2, 3)
-    target.write("ISTASYONLAR")
+    local errRows = kitchen.lastError and 1 or 0
+    local bodyBottom = mh - errRows
 
-    local function writeKdsStation(y, label, okFlag, job)
-        target.setCursorPos(2, y)
+    local function writeKdsStation(x, maxW, y, label, okFlag, job)
+        target.setBackgroundColor(colors.black)
+        target.setCursorPos(x, y)
         target.setTextColor(colors.white)
-        target.write(padRight(label, 14) .. ": ")
-        local vw = math.max(8, mw - 17)
+        target.write(padRight(label, 7) .. ": ")
+        local vw = math.max(5, maxW - 9)
         if not okFlag then
             target.setTextColor(colors.red)
             target.write(padRight("EKSIK", vw))
@@ -623,56 +695,99 @@ local function drawKitchenMonitor(force, st)
         end
     end
 
-    writeKdsStation(4, "Cooking Pot",   st.potOk,    kitchen.stationJobs.cooking_pot)
-    writeKdsStation(5, "Cutting Board", st.boardOk,  kitchen.stationJobs.cutting_board)
-    writeKdsStation(6, "Smoker",        st.smokerOk, kitchen.stationJobs.smoking)
+    if mw >= 38 and bodyBottom >= 12 then
+        -- 2-Column KDS Layout (Stations + Barrels + Logs on Left | Incoming Orders on Right)
+        local midX = math.floor(mw * 0.46)
+        local leftW = midX - 2
+        local rx = midX + 2
+        local rw = math.max(10, mw - rx)
 
-    -- Orders Section
-    target.setCursorPos(2, 8)
-    target.setTextColor(colors.yellow)
-    target.write("GELEN SIPARISLER")
+        target.setBackgroundColor(colors.black)
+        target.setCursorPos(2, 3); target.setTextColor(colors.yellow); target.write(padRight("ISTASYONLAR", leftW))
+        writeKdsStation(2, leftW, 4, "Pot",    st.potOk,    kitchen.stationJobs.cooking_pot)
+        writeKdsStation(2, leftW, 5, "Board",  st.boardOk,  kitchen.stationJobs.cutting_board)
+        writeKdsStation(2, leftW, 6, "Smoker", st.smokerOk, kitchen.stationJobs.smoking)
 
-    local logReserve = math.min(5, math.max(3, math.floor(mh * 0.25)))
-    local ordersEnd = math.max(9, mh - logReserve - 2)
-    local maxOrders = ordersEnd - 9 + 1
+        target.setCursorPos(2, 8); target.setTextColor(colors.yellow); target.write(padRight("DEPOLAR", leftW))
+        target.setCursorPos(2, 9); target.setTextColor(colors.white); target.write("Input  : ")
+        target.setTextColor(st.inputOk and colors.lime or colors.red)
+        target.write(padRight(st.inputOk and string.format("OK (%d)", st.inputCount) or "EKSIK", math.max(5, leftW - 9)))
+        target.setCursorPos(2, 10); target.setTextColor(colors.white); target.write("Musteri: ")
+        target.setTextColor(st.customerOk and colors.lime or colors.red)
+        target.write(padRight(st.customerOk and string.format("OK (%d)", st.customerCount) or "EKSIK", math.max(5, leftW - 9)))
 
-    if #orderHistory == 0 then
-        target.setCursorPos(2, 9)
-        target.setTextColor(colors.lightGray)
-        target.write(padRight("(Bekleyen siparis yok)", mw - 2))
-    else
-        local shown = 0
-        for _, oid in ipairs(orderHistory) do
-            if shown >= maxOrders then break end
-            local o = activeOrders[oid]
-            if o then
-                shown = shown + 1
-                target.setCursorPos(2, 8 + shown)
-                target.setTextColor(o.state == "DELIVERED" and colors.lime or colors.yellow)
-                local tag = (o.state == "DELIVERED") and "[TESLIM]" or "[HAZIRLANIYOR]"
-                local sum = o.summary or ""
-                local prefix = string.format("%s | %s | ", o.id:sub(5, 7), tostring(o.customer):sub(1, 10))
-                local sumW = math.max(6, mw - #prefix - #tag - 4)
-                target.write(padRight(prefix .. padRight(sum, sumW) .. " " .. tag, mw - 2))
+        if bodyBottom >= 13 then
+            target.setCursorPos(2, 12); target.setTextColor(colors.cyan); target.write(padRight("SON KAYITLAR", leftW))
+            local maxLogs = math.max(0, bodyBottom - 13 + 1)
+            local startIdx = math.max(1, #logLines - maxLogs + 1)
+            for i = 0, maxLogs - 1 do
+                local ln = logLines[startIdx + i]
+                if ln then
+                    local shortLn = ln:gsub("^%[%d%d:%d%d:%d%d%]%s*", "")
+                    target.setCursorPos(2, 13 + i)
+                    target.setTextColor(shortLn:find("HATA:", 1, true) and colors.orange or colors.lightGray)
+                    target.write(padRight(shortLn, leftW))
+                end
             end
         end
-    end
 
-    -- Footer: Logs + Optional Error Banner
-    local logHeaderY = ordersEnd + 1
-    if logHeaderY < mh then
-        target.setCursorPos(2, logHeaderY)
-        target.setTextColor(colors.cyan)
-        target.write("SON KAYITLAR")
-        local errRows = kitchen.lastError and 1 or 0
-        local maxLogs = math.max(0, (mh - errRows) - (logHeaderY + 1) + 1)
-        local startIdx = math.max(1, #logLines - maxLogs + 1)
-        target.setTextColor(colors.lightGray)
-        for i = 0, maxLogs - 1 do
-            local ln = logLines[startIdx + i]
-            if ln then
-                target.setCursorPos(2, logHeaderY + 1 + i)
-                target.write(padRight(ln, mw - 2))
+        for ry = 3, bodyBottom do
+            target.setCursorPos(midX, ry)
+            target.setTextColor(colors.gray)
+            target.write("|")
+        end
+
+        target.setCursorPos(rx, 3); target.setTextColor(colors.yellow); target.write(padRight("GELEN SIPARISLER", rw))
+        if #orderHistory == 0 then
+            target.setCursorPos(rx, 4)
+            target.setTextColor(colors.lightGray)
+            target.write(padRight("(Bekleyen siparis yok)", rw))
+        else
+            local curY = 4
+            for _, oid in ipairs(orderHistory) do
+                if curY > bodyBottom then break end
+                local o = activeOrders[oid]
+                if o then
+                    local isDone = (o.state == "DELIVERED")
+                    local tag = isDone and "[TESLIM]" or "[HAZIRL.]"
+                    target.setCursorPos(rx, curY)
+                    target.setTextColor(isDone and colors.lime or colors.yellow)
+                    local head = string.format("#%s %s", o.id:sub(5, 7), tostring(o.customer):sub(1, math.max(6, rw - #tag - 6)))
+                    target.write(padRight(head .. " " .. tag, rw))
+                    curY = curY + 1
+                    if curY <= bodyBottom and o.summary and o.summary ~= "" then
+                        target.setCursorPos(rx, curY)
+                        target.setTextColor(colors.white)
+                        target.write(padRight("  " .. o.summary, rw))
+                        curY = curY + 1
+                    end
+                end
+            end
+        end
+    else
+        -- Compact single-column fallback for very narrow monitors
+        target.setBackgroundColor(colors.black)
+        target.setCursorPos(2, 3); target.setTextColor(colors.yellow); target.write("ISTASYONLAR")
+        writeKdsStation(2, mw - 2, 4, "Pot",    st.potOk,    kitchen.stationJobs.cooking_pot)
+        writeKdsStation(2, mw - 2, 5, "Board",  st.boardOk,  kitchen.stationJobs.cutting_board)
+        writeKdsStation(2, mw - 2, 6, "Smoker", st.smokerOk, kitchen.stationJobs.smoking)
+
+        local oStart = 8
+        target.setCursorPos(2, oStart); target.setTextColor(colors.yellow); target.write("GELEN SIPARISLER")
+        if #orderHistory == 0 then
+            target.setCursorPos(2, oStart + 1); target.setTextColor(colors.lightGray); target.write("(Yok)")
+        else
+            local curY = oStart + 1
+            for _, oid in ipairs(orderHistory) do
+                if curY > bodyBottom then break end
+                local o = activeOrders[oid]
+                if o then
+                    target.setCursorPos(2, curY)
+                    target.setTextColor(o.state == "DELIVERED" and colors.lime or colors.yellow)
+                    local tag = (o.state == "DELIVERED") and "[OK]" or "[..]"
+                    target.write(padRight(string.format("#%s %s %s", o.id:sub(5, 7), tostring(o.summary or o.customer), tag), mw - 2))
+                    curY = curY + 1
+                end
             end
         end
     end
@@ -705,6 +820,7 @@ local function handleKioskTouch(side, tx, ty)
                     customer = "Kiosk",
                     items    = { { id = hit.recipeKey, qty = 1 } }
                 })
+                local nowClk = os.clock and os.clock() or 0
                 if okE then
                     activeOrders[oid] = {
                         id        = oid,
@@ -717,9 +833,15 @@ local function handleKioskTouch(side, tx, ty)
                     }
                     table.insert(orderHistory, 1, oid)
                     while #orderHistory > 12 do table.remove(orderHistory) end
+                    kioskNotice = "Siparis alindi: " .. tostring(hit.name)
+                    kioskNoticeErr = false
+                    kioskNoticeUntil = nowClk + 6
                     logActivity("Kiosk siparisi: " .. tostring(hit.name))
                     if resE.state == "DELIVERED" then notifyOrderDelivered(oid) end
                 else
+                    kioskNotice = "Hata: " .. tostring(resE)
+                    kioskNoticeErr = true
+                    kioskNoticeUntil = nowClk + 6
                     logActivity("Kiosk hatasi: " .. tostring(resE), true)
                 end
                 return
@@ -850,6 +972,26 @@ local function buildSettingsRows()
               local v = cycleOption(kitchen.cfg.customerMonitor, d.monitors, dir)
               kitchen.cfg.customerMonitor = (v ~= "") and v or nil
               lastKioskSig = nil; lastKitchenMonSig = nil
+          end },
+        { label = "Mutfak Font Boyutu",   val = tostring(kitchen.cfg.kitchenMonScale or 1.0) .. "x",
+          cycle = function(dir)
+              local scales = { "0.5", "1.0", "1.5", "2.0" }
+              local cur = string.format("%.1f", tonumber(kitchen.cfg.kitchenMonScale) or 1.0)
+              local idx = 2
+              for i, sv in ipairs(scales) do if sv == cur then idx = i; break end end
+              idx = ((idx - 1 + (dir or 1)) % #scales) + 1
+              kitchen.cfg.kitchenMonScale = tonumber(scales[idx])
+              lastKitchenMonSig = nil
+          end },
+        { label = "Musteri Font Boyutu",  val = tostring(kitchen.cfg.customerMonScale or 0.5) .. "x",
+          cycle = function(dir)
+              local scales = { "0.5", "1.0", "1.5" }
+              local cur = string.format("%.1f", tonumber(kitchen.cfg.customerMonScale) or 0.5)
+              local idx = 1
+              for i, sv in ipairs(scales) do if sv == cur then idx = i; break end end
+              idx = ((idx - 1 + (dir or 1)) % #scales) + 1
+              kitchen.cfg.customerMonScale = tonumber(scales[idx])
+              lastKioskSig = nil
           end },
         { label = "Ucretsiz Mod (Free)",  val = kitchen.cfg.freeMode and "ACIK (Bedava)" or "KAPALI (DB Bank)",
           cycle = function() kitchen.cfg.freeMode = not kitchen.cfg.freeMode end },
