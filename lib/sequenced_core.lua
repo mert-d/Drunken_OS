@@ -1264,8 +1264,19 @@ function SequencedCore:findMatchingInputSlot(invSlots, matcher)
     return nil, nil
 end
 
+function SequencedCore:isKeepHeldMoldItem(itemName)
+    if type(itemName) ~= "string" or itemName == "" then return false end
+    for _, rec in pairs(self.recipes or {}) do
+        for _, st in ipairs(rec.sequence or {}) do
+            if st.type == "deploying" and st.keepHeldItem and self:itemMatchesMatcher(itemName, st.item) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function SequencedCore:reclaimPreloadedDeployer(keepMatcher)
-    if not self.preloadedDeployerItem then return 0 end
     local deployerName = self.cfg.stations and self.cfg.stations.deployer
     if type(deployerName) ~= "string" or deployerName == "" or not isPeriphPresent(deployerName) then
         self.preloadedDeployerItem = nil
@@ -1275,6 +1286,12 @@ function SequencedCore:reclaimPreloadedDeployer(keepMatcher)
     if not heldItem then
         self.preloadedDeployerItem = nil
         return 0
+    end
+    if not self.preloadedDeployerItem then
+        self:ensureItemTags(deployerName, heldSlot or 1, heldItem.name)
+        if self:isKeepHeldMoldItem(heldItem.name) then
+            return 0
+        end
     end
     if type(keepMatcher) == "string" and keepMatcher ~= "" and self:itemMatchesMatcher(heldItem.name, keepMatcher) then
         return 0
@@ -1736,9 +1753,7 @@ function SequencedCore:step(opts)
             return { action = "ERROR", error = self.lastError }
         end
         if totalItems == 0 then
-            if self.preloadedDeployerItem then
-                self:reclaimPreloadedDeployer(nil)
-            end
+            self:reclaimPreloadedDeployer(nil)
             self.status = "IDLE"
             self.lastError = nil
             return { action = "IDLE" }
@@ -1748,7 +1763,7 @@ function SequencedCore:step(opts)
         local matched = self:matchRecipe(invCounts, opts)
         if not matched then
             local minTot = (type(opts) == "table" and tonumber(opts.minTotalCount)) or 1
-            if minTot <= 1 and self.preloadedDeployerItem then
+            if minTot <= 1 then
                 self:reclaimPreloadedDeployer(nil)
             end
             self.status = "IDLE"
