@@ -309,6 +309,15 @@ local okAll, errAll = pcall(function()
         assert_true(srvChunk ~= nil, "Restaurant_Queue_Manager.lua compiles cleanly: " .. tostring(srvErr))
         local appChunk, appErr = loadfile("apps/drunken_bites.lua")
         assert_true(appChunk ~= nil, "apps/drunken_bites.lua compiles cleanly: " .. tostring(appErr))
+
+        kitchen.cfg.kitchenMonitor = "monitor_1"
+        kitchen.cfg.customerMonitor = "monitor_2"
+        kitchen:saveConfig()
+        kitchen.cfg.kitchenMonitor = nil
+        kitchen.cfg.customerMonitor = nil
+        kitchen:loadConfig()
+        assert_eq(kitchen.cfg.kitchenMonitor, "monitor_1", "kitchenMonitor persisted through save/loadConfig")
+        assert_eq(kitchen.cfg.customerMonitor, "monitor_2", "customerMonitor persisted through save/loadConfig")
     end
 
     -- 2. Spontaneous AE2 Autocraft Flow (Cooking Pot -> AE2 Pattern Provider)
