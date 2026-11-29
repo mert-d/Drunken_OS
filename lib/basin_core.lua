@@ -642,41 +642,45 @@ function BasinCore:discoverPeripherals()
     local ok, names = pcall(peripheral.getNames)
     if not (ok and type(names) == "table") then return res end
 
+    local seenNames = {}
     for _, name in ipairs(names) do
-        local isCrafter = nameOrTypeContains(name, "mechanical_crafter")
-        local isDeployer = nameOrTypeContains(name, "deployer")
-        local isDepot = nameOrTypeContains(name, "depot")
-        local isBasin = nameOrTypeContains(name, "basin")
-        local isProvider = nameOrTypeContains(name, "pattern_provider")
-        local isSpout = nameOrTypeContains(name, "spout")
+        if not seenNames[name] then
+            seenNames[name] = true
+            local isCrafter = nameOrTypeContains(name, "mechanical_crafter")
+            local isDeployer = nameOrTypeContains(name, "deployer")
+            local isDepot = nameOrTypeContains(name, "depot")
+            local isBasin = nameOrTypeContains(name, "basin")
+            local isProvider = nameOrTypeContains(name, "pattern_provider")
+            local isSpout = nameOrTypeContains(name, "spout")
 
-        if hasPeriphType(name, "monitor") then
-            table.insert(res.monitors, name)
-        elseif hasPeriphType(name, "modem") then
-            local okW, isW = callPeriph(name, "isWireless")
-            if okW and isW then table.insert(res.wirelessModems, name) end
-        elseif isBasin then
-            table.insert(res.basins, name)
-        elseif isProvider then
-            table.insert(res.ae2Providers, name)
-        elseif not isCrafter and not isDeployer and not isDepot and not nameOrTypeContains(name, "redstone_relay") then
-            local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
-            if not isTank and not isSpout then
-                local okT, tVal = callPeriph(name, "tanks")
-                if okT and type(tVal) == "table" then isTank = true end
-            end
-            if isTank and not isSpout then
-                table.insert(res.fluidTanks, name)
-            end
+            if hasPeriphType(name, "monitor") then
+                table.insert(res.monitors, name)
+            elseif hasPeriphType(name, "modem") then
+                local okW, isW = callPeriph(name, "isWireless")
+                if okW and isW then table.insert(res.wirelessModems, name) end
+            elseif isBasin then
+                table.insert(res.basins, name)
+            elseif isProvider then
+                table.insert(res.ae2Providers, name)
+            elseif not isCrafter and not isDeployer and not isDepot and not nameOrTypeContains(name, "redstone_relay") then
+                local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
+                if not isTank and not isSpout then
+                    local okT, tVal = callPeriph(name, "tanks")
+                    if okT and type(tVal) == "table" then isTank = true end
+                end
+                if isTank and not isSpout then
+                    table.insert(res.fluidTanks, name)
+                end
 
-            local isInv = hasPeriphType(name, "inventory")
-            if not isInv and not isTank then
-                local okL = callPeriph(name, "list")
-                local okS = callPeriph(name, "size")
-                isInv = (okL or okS) == true
-            end
-            if isInv then
-                table.insert(res.inventories, name)
+                local isInv = hasPeriphType(name, "inventory")
+                if not isInv and not isTank then
+                    local okL = callPeriph(name, "list")
+                    local okS = callPeriph(name, "size")
+                    isInv = (okL or okS) == true
+                end
+                if isInv then
+                    table.insert(res.inventories, name)
+                end
             end
         end
     end
@@ -992,37 +996,116 @@ function BasinCore:getEffectiveStatus()
     return self.status or "IDLE"
 end
 
-local function isRecipeOutputReady(self, job, basinCounts, basinFluids)
+local function pushItemSlotToAE2(srcPeriph, ae2Name, slot, count)
+    local rem = tonumber(count) or 0
+    if rem <= 0 then return 0 end
+    local okP, moved = callPeriph(srcPeriph, "pushItems", ae2Name, slot, rem)
+    local total = (okP and tonumber(moved)) or 0
+    rem = rem - total
+    if rem > 0 then
+        local okPull, pulled = callPeriph(ae2Name, "pullItems", srcPeriph, slot, rem)
+        local p = (okPull and tonumber(pulled)) or 0
+        total = total + p
+        rem = rem - p
+    end
+    if rem > 0 then
+        local okSz, ae2Size = callPeriph(ae2Name, "size")
+        local maxTgt = (okSz and tonumber(ae2Size)) or 9
+        for tgtSlot = 1, math.min(27, maxTgt) do
+            local okS, mS = callPeriph(srcPeriph, "pushItems", ae2Name, slot, rem, tgtSlot)
+            local got = (okS and tonumber(mS)) or 0
+            total = total + got
+            rem = rem - got
+            if rem <= 0 then break end
+        end
+    end
+    return total
+end
+
+local function isRecipeOutputReady(self, job, basinCounts, basinSlots, basinFluids)
     local rec = job.recipe
+
+    -- Hardware check: Create Basin slots 10..18 are `outputInventory` (forbidInsertion)
+    if type(basinSlots) == "table" then
+        for slotNum, info in pairs(basinSlots) do
+            if (tonumber(slotNum) or 0) >= 10 and info and (tonumber(info.count) or 0) > 0 then
+                return true
+            end
+        end
+    end
+
+    -- Exact expected outputs check
+    local exactReady = true
     for _, resSpec in ipairs(rec.results or {}) do
         local have = tonumber(basinCounts[resSpec.item]) or 0
         local need = tonumber(resSpec.count) or 1
         local pushedIn = tonumber(job.pushedInputs and job.pushedInputs[resSpec.item]) or 0
         if have < need then
-            return false
+            exactReady = false
+            break
         end
         if pushedIn > 0 and have <= pushedIn then
-            -- Catalyst / duplication guard: verify at least one other input was consumed
             for inItem, inCnt in pairs(job.pushedInputs or {}) do
                 if inItem ~= resSpec.item and (tonumber(basinCounts[inItem]) or 0) >= inCnt then
-                    return false
+                    exactReady = false
+                    break
                 end
             end
         end
     end
 
-    for reqFluid, reqAmt in pairs(rec.fluidResults or {}) do
-        local matchedAmt = 0
-        for bFluid, bAmt in pairs(basinFluids or {}) do
-            if self:fluidMatchesMatcher(bFluid, reqFluid) then
-                matchedAmt = matchedAmt + (tonumber(bAmt) or 0)
+    if exactReady then
+        for reqFluid, reqAmt in pairs(rec.fluidResults or {}) do
+            local matchedAmt = 0
+            for bFluid, bAmt in pairs(basinFluids or {}) do
+                if self:fluidMatchesMatcher(bFluid, reqFluid) then
+                    matchedAmt = matchedAmt + (tonumber(bAmt) or 0)
+                end
+            end
+            if matchedAmt < (tonumber(reqAmt) or 1) then
+                exactReady = false
+                break
             end
         end
-        if matchedAmt < (tonumber(reqAmt) or 1) then
-            return false
+    end
+    if exactReady then
+        return true
+    end
+
+    -- Unified / KubeJS runtime output check (e.g. create:brass_ingot -> ftbmaterials:brass_ingot):
+    -- If pushed inputs were consumed AND a new non-input item or fluid appeared in the Basin, it finished!
+    local pushedInputs = job.pushedInputs or {}
+    local pushedFluids = job.pushedFluids or {}
+    local inputConsumed = false
+    for inItem, inCnt in pairs(pushedInputs) do
+        if (tonumber(basinCounts[inItem]) or 0) < inCnt then
+            inputConsumed = true
+            break
         end
     end
-    return true
+    if not inputConsumed then
+        for inFluid, inAmt in pairs(pushedFluids) do
+            if (tonumber(basinFluids and basinFluids[inFluid]) or 0) < inAmt then
+                inputConsumed = true
+                break
+            end
+        end
+    end
+
+    if inputConsumed then
+        for bItem, bCnt in pairs(basinCounts or {}) do
+            if (tonumber(bCnt) or 0) > (tonumber(pushedInputs[bItem]) or 0) then
+                return true
+            end
+        end
+        for bFluid, bAmt in pairs(basinFluids or {}) do
+            if (tonumber(bAmt) or 0) > (tonumber(pushedFluids[bFluid]) or 0) then
+                return true
+            end
+        end
+    end
+
+    return false
 end
 
 function BasinCore:pollActiveJobs()
@@ -1042,55 +1125,70 @@ function BasinCore:pollActiveJobs()
                 local rec = job.recipe
                 local basinCounts, basinSlots = self:getInventoryCounts(basinName)
                 local needFluidCheck = (rec.fluidResults and next(rec.fluidResults) ~= nil)
+                    or (job.pushedFluids and next(job.pushedFluids) ~= nil)
+                    or (rec.results == nil or #rec.results == 0)
                 local basinFluids = {}
-                if needFluidCheck then
+                if needFluidCheck or job.phase == "DRAINING" then
                     basinFluids = self:getFluidTankAmounts(basinName)
                 end
 
-                if job.phase ~= "DRAINING" and isRecipeOutputReady(self, job, basinCounts, basinFluids) then
+                if job.phase ~= "DRAINING" and isRecipeOutputReady(self, job, basinCounts, basinSlots, basinFluids) then
                     job.phase = "DRAINING"
                     job.timedOut = false
                     self.warnings[slotKey] = nil
                 end
 
                 if job.phase == "DRAINING" then
+                    local pushedInputs = job.pushedInputs or {}
+                    local pushedFluids = job.pushedFluids or {}
+
                     if ae2Ready then
                         for _, slot in ipairs(sortedNumericKeys(basinSlots)) do
                             local info = basinSlots[slot]
                             if info and info.count > 0 then
-                                local okP, moved = callPeriph(basinName, "pushItems", ae2Name, slot, info.count)
-                                if not (okP and (tonumber(moved) or 0) > 0) then
-                                    callPeriph(ae2Name, "pullItems", basinName, slot, info.count)
+                                -- Drain output slots (>=10) or any produced/remaining items once mixing completed
+                                local isUnconsumedRawInput = (slot < 10)
+                                    and (pushedInputs[info.name] ~= nil)
+                                    and (tonumber(basinCounts[info.name]) or 0) <= (tonumber(pushedInputs[info.name]) or 0)
+                                    and next(rec.fluidResults or {}) ~= nil
+                                if not isUnconsumedRawInput then
+                                    pushItemSlotToAE2(basinName, ae2Name, slot, info.count)
                                 end
                             end
                         end
-                        if needFluidCheck then
-                            for reqFluid, reqAmt in pairs(rec.fluidResults) do
-                                for bFluid, bAmt in pairs(basinFluids) do
-                                    if bAmt > 0 and self:fluidMatchesMatcher(bFluid, reqFluid) then
-                                        local toPush = math.min(bAmt, reqAmt)
-                                        local okF, movedF = callPeriph(basinName, "pushFluid", ae2Name, toPush, bFluid)
-                                        if not (okF and (tonumber(movedF) or 0) > 0) then
-                                            callPeriph(ae2Name, "pullFluid", basinName, toPush, bFluid)
-                                        end
-                                    end
+                        for bFluid, bAmt in pairs(basinFluids) do
+                            local inAmt = tonumber(pushedFluids[bFluid]) or 0
+                            local isExpectedFluid = false
+                            for reqFluid in pairs(rec.fluidResults or {}) do
+                                if self:fluidMatchesMatcher(bFluid, reqFluid) then
+                                    isExpectedFluid = true
+                                    break
+                                end
+                            end
+                            if bAmt > 0 and (isExpectedFluid or bAmt > inAmt or inAmt == 0) then
+                                local okF, movedF = callPeriph(basinName, "pushFluid", ae2Name, bAmt, bFluid)
+                                if not (okF and (tonumber(movedF) or 0) > 0) then
+                                    callPeriph(ae2Name, "pullFluid", basinName, bAmt, bFluid)
                                 end
                             end
                         end
                     end
 
-                    local postCounts = self:getInventoryCounts(basinName)
+                    local postCounts, postSlots = self:getInventoryCounts(basinName)
                     local itemsEmpty = true
-                    for _, resSpec in ipairs(rec.results or {}) do
-                        if (tonumber(postCounts[resSpec.item]) or 0) > 0 then
-                            itemsEmpty = false
-                            break
+                    for sNum, sInfo in pairs(postSlots) do
+                        if sInfo and sInfo.count > 0 then
+                            local isRawCatalyst = (sNum < 10) and (pushedInputs[sInfo.name] ~= nil) and next(rec.fluidResults or {}) ~= nil
+                            if not isRawCatalyst then
+                                itemsEmpty = false
+                                break
+                            end
                         end
                     end
                     local fluidsEmpty = true
                     if needFluidCheck then
                         local postFluids = self:getFluidTankAmounts(basinName)
-                        for reqFluid in pairs(rec.fluidResults) do
+                        for reqFluid in pairs(rec.fluidResults or {}) do
                             for bFluid, bAmt in pairs(postFluids) do
                                 if bAmt > 0 and self:fluidMatchesMatcher(bFluid, reqFluid) then
                                     fluidsEmpty = false
@@ -1110,6 +1208,8 @@ function BasinCore:pollActiveJobs()
                         self.lastAction = string.format("%s [%s] -> OK", tostring(rec.name), def.label)
                         self:broadcastCraftEvent(rec.name, def.heat, def.proc)
                         table.insert(finished, { slot = slotKey, heat = def.heat, processType = def.proc, recipe = rec.name })
+                    else
+                        self.lastAction = string.format("AE2 iade bekleniyor (%s)", tostring(rec.name))
                     end
                 elseif (now - (job.startedAt or now)) > timeoutLimit then
                     local machineHint = (def.proc == "compacting") and "Press RPM / Burner!" or "Mixer RPM / Burner!"
@@ -1119,6 +1219,21 @@ function BasinCore:pollActiveJobs()
                     self.lastError = warnMsg
                     self.lastAction = warnMsg
                     table.insert(timeouts, { slot = slotKey, heat = def.heat, recipe = rec.name, error = warnMsg })
+                end
+            end
+        elseif ae2Ready then
+            -- Sweep any stranded finished output sitting in Create's outputInventory (slots 10..18) of an idle Basin
+            local cfgTbl = self.cfg[def.cfgTable] or {}
+            local idleBasin = cfgTbl[def.heat]
+            if type(idleBasin) == "string" and idleBasin ~= "" and isPeriphPresent(idleBasin) then
+                local _, idleSlots = self:getInventoryCounts(idleBasin)
+                for sNum, sInfo in pairs(idleSlots) do
+                    if (tonumber(sNum) or 0) >= 10 and sInfo and sInfo.count > 0 then
+                        local moved = pushItemSlotToAE2(idleBasin, ae2Name, sNum, sInfo.count)
+                        if moved > 0 then
+                            self.lastAction = string.format("AE2 iade (%s): %dx", def.label, moved)
+                        end
+                    end
                 end
             end
         end
@@ -1315,6 +1430,7 @@ function BasinCore:tryStartJobs(reservedMatchers)
                             end
                         end
 
+                        local pushedFluids = {}
                         if allPushed then
                             for _, stepFluid in ipairs(fluidPlan) do
                                 local okF, movedF = callPeriph(tankName, "pushFluid", basinName, stepFluid.amount, stepFluid.fluidName)
@@ -1325,6 +1441,7 @@ function BasinCore:tryStartJobs(reservedMatchers)
                                 end
                                 if actualF > 0 then
                                     fluidPool[stepFluid.fluidName] = math.max(0, (fluidPool[stepFluid.fluidName] or 0) - actualF)
+                                    pushedFluids[stepFluid.fluidName] = (pushedFluids[stepFluid.fluidName] or 0) + actualF
                                 else
                                     allPushed = false
                                     break
@@ -1342,6 +1459,7 @@ function BasinCore:tryStartJobs(reservedMatchers)
                                 phase        = "MIXING",
                                 startedAt    = safeClock(),
                                 pushedInputs = pushedInputs,
+                                pushedFluids = pushedFluids,
                                 timedOut     = false
                             }
                             self.warnings[slotKey] = nil

@@ -546,47 +546,51 @@ function SequencedCore:discoverPeripherals()
     local ok, names = pcall(peripheral.getNames)
     if not (ok and type(names) == "table") then return res end
 
+    local seenNames = {}
     for _, name in ipairs(names) do
-        local isCrafter = nameOrTypeContains(name, "mechanical_crafter")
-        local isDeployer = nameOrTypeContains(name, "deployer")
-        local isDepot = nameOrTypeContains(name, "depot")
-        local isBasin = nameOrTypeContains(name, "basin")
-        local isProvider = nameOrTypeContains(name, "pattern_provider")
-        local isSpout = nameOrTypeContains(name, "spout")
+        if not seenNames[name] then
+            seenNames[name] = true
+            local isCrafter = nameOrTypeContains(name, "mechanical_crafter")
+            local isDeployer = nameOrTypeContains(name, "deployer")
+            local isDepot = nameOrTypeContains(name, "depot")
+            local isBasin = nameOrTypeContains(name, "basin")
+            local isProvider = nameOrTypeContains(name, "pattern_provider")
+            local isSpout = nameOrTypeContains(name, "spout")
 
-        if hasPeriphType(name, "monitor") then
-            table.insert(res.monitors, name)
-        elseif hasPeriphType(name, "modem") then
-            local okW, isW = callPeriph(name, "isWireless")
-            if okW and isW then table.insert(res.wirelessModems, name) end
-        elseif isDeployer then
-            table.insert(res.deployers, name)
-        elseif isDepot then
-            table.insert(res.depots, name)
-        elseif isSpout then
-            table.insert(res.spouts, name)
-        elseif isBasin then
-            table.insert(res.basins, name)
-        elseif isProvider then
-            table.insert(res.ae2Providers, name)
-        elseif not isCrafter and not nameOrTypeContains(name, "redstone_relay") then
-            local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
-            if not isTank then
-                local okT, tVal = callPeriph(name, "tanks")
-                if okT and type(tVal) == "table" then isTank = true end
-            end
-            if isTank then
-                table.insert(res.fluidTanks, name)
-            end
+            if hasPeriphType(name, "monitor") then
+                table.insert(res.monitors, name)
+            elseif hasPeriphType(name, "modem") then
+                local okW, isW = callPeriph(name, "isWireless")
+                if okW and isW then table.insert(res.wirelessModems, name) end
+            elseif isDeployer then
+                table.insert(res.deployers, name)
+            elseif isDepot then
+                table.insert(res.depots, name)
+            elseif isSpout then
+                table.insert(res.spouts, name)
+            elseif isBasin then
+                table.insert(res.basins, name)
+            elseif isProvider then
+                table.insert(res.ae2Providers, name)
+            elseif not isCrafter and not nameOrTypeContains(name, "redstone_relay") then
+                local isTank = hasPeriphType(name, "fluid_storage") or nameOrTypeContains(name, "tank")
+                if not isTank then
+                    local okT, tVal = callPeriph(name, "tanks")
+                    if okT and type(tVal) == "table" then isTank = true end
+                end
+                if isTank then
+                    table.insert(res.fluidTanks, name)
+                end
 
-            local isInv = hasPeriphType(name, "inventory")
-            if not isInv and not isTank then
-                local okL = callPeriph(name, "list")
-                local okS = callPeriph(name, "size")
-                isInv = (okL or okS) == true
-            end
-            if isInv then
-                table.insert(res.inventories, name)
+                local isInv = hasPeriphType(name, "inventory")
+                if not isInv and not isTank then
+                    local okL = callPeriph(name, "list")
+                    local okS = callPeriph(name, "size")
+                    isInv = (okL or okS) == true
+                end
+                if isInv then
+                    table.insert(res.inventories, name)
+                end
             end
         end
     end
@@ -1172,6 +1176,34 @@ function SequencedCore:resetActiveJob()
     self.lastAction = "Aktif is sifirlandi"
 end
 
+local function pushDepotStackToTarget(srcDepot, targetName, slot, count)
+    local rem = tonumber(count) or 0
+    if rem <= 0 or type(targetName) ~= "string" or targetName == "" or not isPeriphPresent(targetName) then
+        return 0
+    end
+    local okP, moved = callPeriph(srcDepot, "pushItems", targetName, slot, rem)
+    local total = (okP and tonumber(moved)) or 0
+    rem = rem - total
+    if rem > 0 then
+        local okPull, pulled = callPeriph(targetName, "pullItems", srcDepot, slot, rem)
+        local p = (okPull and tonumber(pulled)) or 0
+        total = total + p
+        rem = rem - p
+    end
+    if rem > 0 then
+        local okSz, tSize = callPeriph(targetName, "size")
+        local maxTgt = (okSz and tonumber(tSize)) or 9
+        for tgtSlot = 1, math.min(27, maxTgt) do
+            local okS, mS = callPeriph(srcDepot, "pushItems", targetName, slot, rem, tgtSlot)
+            local got = (okS and tonumber(mS)) or 0
+            total = total + got
+            rem = rem - got
+            if rem <= 0 then break end
+        end
+    end
+    return total
+end
+
 function SequencedCore:finishActiveJob()
     local job = self.activeJob
     if not job then return { action = "IDLE" } end
@@ -1187,9 +1219,21 @@ function SequencedCore:finishActiveJob()
 
     local rec = job.recipe
     local ae2Name = self.cfg.ae2Name
-    if finalItem.name == rec.result then
-        if type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name) then
-            callPeriph(finalDepot, "pushItems", ae2Name, finalSlot, finalItem.count)
+    local ae2Ready = (type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name))
+    local isDeterministic = ((tonumber(rec.chance) or 1.0) >= 0.9999)
+    local finalLeaf = tostring(finalItem.name):gsub("^[^:]+:", "")
+    local expectedLeaf = tostring(rec.result or ""):gsub("^[^:]+:", "")
+    local isPrimaryProduct = (finalItem.name == rec.result) or isDeterministic or (expectedLeaf ~= "" and finalLeaf == expectedLeaf)
+
+    if isPrimaryProduct then
+        if ae2Ready then
+            local moved = pushDepotStackToTarget(finalDepot, ae2Name, finalSlot, finalItem.count)
+            if moved < (tonumber(finalItem.count) or 1) then
+                job.state = "FINISH_JOB"
+                self.status = "CRAFTING"
+                self.lastAction = "AE2 Provider dolu, iade bekleniyor..."
+                return { action = "WAITING_AE2", recipe = rec.name }
+            end
         end
         self.totalCrafted = self.totalCrafted + 1
         self.lastRecipe = rec.name
@@ -1201,22 +1245,25 @@ function SequencedCore:finishActiveJob()
         self:broadcastCraftEvent(rec.name)
         return { action = "FINISHED", recipe = rec.name, result = finalItem.name, scrap = false }
     else
-        -- Probabilistic scrap handling
+        -- Probabilistic scrap handling (only when rec.chance < 1.0)
         local trashName = self.cfg.trashName
         local dest = nil
         if type(trashName) == "string" and trashName ~= "" and isPeriphPresent(trashName) then
             dest = trashName
-        elseif type(ae2Name) == "string" and ae2Name ~= "" and isPeriphPresent(ae2Name) then
+        elseif ae2Ready then
             dest = ae2Name
         end
         if dest then
-            callPeriph(finalDepot, "pushItems", dest, finalSlot, finalItem.count)
+            local moved = pushDepotStackToTarget(finalDepot, dest, finalSlot, finalItem.count)
+            if moved < (tonumber(finalItem.count) or 1) and dest ~= ae2Name and ae2Ready then
+                dest = ae2Name
+                pushDepotStackToTarget(finalDepot, ae2Name, finalSlot, finalItem.count)
+            end
         end
         self.totalScraps = self.totalScraps + 1
         self.lastError = nil
         self.status = "IDLE"
-        local shortScrap = tostring(finalItem.name):gsub("^[^:]+:", "")
-        self.lastAction = "UYARI: Sansli tarif hurda uretti! (" .. shortScrap .. ")"
+        self.lastAction = "UYARI: Sansli tarif hurda uretti! (" .. finalLeaf .. ")"
         self.activeJob = nil
         return { action = "SCRAP", recipe = rec.name, result = finalItem.name, scrap = true, routedTo = dest }
     end

@@ -712,6 +712,83 @@ local okAll, errAll = pcall(function()
         assert_eq(ae2Counts["createbigcannons:cast_iron_ingot"], 1, "1x Cast Iron Ingot returned to AE2")
         assert_eq(ae2Counts["create_new_age:blank_circuit"], 4, "4x Blank Circuit returned to AE2")
     end
+
+    -- 7. test_unified_output_and_slot10_ae2_return
+    do
+        print("[7] test_unified_output_and_slot10_ae2_return")
+        local env = createBasinEnv()
+        -- Make create:basin_1 an 18-slot Basin (slots 1..9 inputInventory + 10..18 outputInventory, like real Create!)
+        env.makeContainer("create:basin_1", { "create:basin", "inventory", "fluid_storage" }, {}, {}, 18)
+
+        package.loaded["lib.sequenced_core"] = nil
+        package.loaded["lib.basin_core"] = nil
+        local SequencedCore = require("lib.sequenced_core")
+        local BasinCore = require("lib.basin_core")
+
+        local core = BasinCore.new({
+            autoLoad = true,
+            config = {
+                nodeId = "BASIN-UNIFIED",
+                inputName = "sophisticatedstorage:barrel_0",
+                ae2Name = "extendedae:ex_pattern_provider_0",
+                basins = { heated = "create:basin_1" }
+            }
+        })
+
+        -- Verify deduplication replaced shadowed create:brass_ingot with ftbmaterials:brass_ingot
+        assert_true(core.recipes["ftbmaterials:brass_ingot"] ~= nil, "DB contains unified ftbmaterials:brass_ingot")
+        assert_eq(core.recipes["create:brass_ingot"], nil, "Shadowed create:brass_ingot deduplicated out")
+
+        -- Even if AlmostUnified dynamically rewrites output to a completely different namespace at runtime,
+        -- AND places it in slot 10 (Create's outputInventory), BasinCore detects and returns it to AE2!
+        local inputBarrel = env.periphs["sophisticatedstorage:barrel_0"]
+        local heatedBasin = env.periphs["create:basin_1"]
+        local ae2 = env.periphs["extendedae:ex_pattern_provider_0"]
+
+        inputBarrel._slots[1] = { name = "minecraft:copper_ingot", count = 1 }
+        inputBarrel._slots[2] = { name = "create:zinc_ingot", count = 1 }
+        assert_eq(core:step().action, "STARTED", "Started Brass Ingot mixing")
+
+        heatedBasin._slots = { [10] = { name = "custompack:unified_brass_ingot", count = 2 } }
+        local fin = core:step()
+        assert_eq(fin.action, "FINISHED", "Detected runtime-unified output in Basin slot 10")
+        assert_eq(ae2._slots[1].name, "custompack:unified_brass_ingot", "Runtime-unified output pushed to AE2")
+        assert_eq(ae2._slots[1].count, 2, "2x runtime-unified output returned to AE2")
+
+        -- Verify SequencedCore with trashName configured NEVER routes a 100%-chance unified output to trash!
+        env.makeContainer("sophisticatedstorage:barrel_trash", { "sophisticatedstorage:barrel", "inventory" }, {}, nil, 27)
+        env.makeContainer("create:depot_1", { "create:depot", "inventory" }, {}, nil, 1)
+        local seqCore = SequencedCore.new({
+            autoLoad = false,
+            autoImportDefault = false,
+            config = {
+                nodeId = "SEQ-UNIFIED",
+                inputName = "sophisticatedstorage:barrel_0",
+                ae2Name = "extendedae:ex_pattern_provider_0",
+                trashName = "sophisticatedstorage:barrel_trash",
+                stations = { pressDepot = "create:depot_1" }
+            }
+        })
+        seqCore.recipes["sturdy"] = {
+            name = "Sturdy Sheet",
+            result = "create:sturdy_sheet",
+            chance = 1.0,
+            baseIngredient = "minecraft:cobblestone",
+            transitionalItem = "create:unprocessed_obsidian_sheet",
+            loops = 1,
+            totalCount = 1,
+            ingredients = { ["minecraft:cobblestone"] = 1 },
+            sequence = { { type = "pressing" } }
+        }
+        inputBarrel._slots = { [1] = { name = "minecraft:cobblestone", count = 1 } }
+        ae2._slots = {}
+        assert_eq(seqCore:step().action, "MOVED", "Started Sturdy Sheet")
+        env.periphs["create:depot_1"]._slots[1] = { name = "ftbmaterials:obsidian_plate", count = 1 }
+        local sFin = seqCore:step()
+        assert_eq(sFin.action, "FINISHED", "100%-chance unified sequenced output treated as FINISHED, not SCRAP")
+        assert_eq(ae2._slots[1].name, "ftbmaterials:obsidian_plate", "Unified sequenced output returned to AE2")
+        assert_true(env.periphs["sophisticatedstorage:barrel_trash"]._slots[1] == nil, "Trash barrel stayed empty")
+    end
 end)
 
 restoreGlobals()

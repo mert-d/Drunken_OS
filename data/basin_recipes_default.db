@@ -59,16 +59,6 @@
     results = { { item = "create:blaze_cake_base", count = 1 } },
     fluidResults = {  }
   },
-  ["create:brass_ingot"] = {
-    name = "Brass Ingot",
-    processType = "mixing",
-    heatRequirement = "heated",
-    totalCount = 2,
-    ingredients = { ["#c:ingots/copper"] = 1, ["#c:ingots/zinc"] = 1 },
-    fluidIngredients = {  },
-    results = { { item = "create:brass_ingot", count = 2 } },
-    fluidResults = {  }
-  },
   ["create:chocolate"] = {
     name = "Chocolate",
     processType = "mixing",
@@ -526,8 +516,8 @@
     totalCount = 1,
     ingredients = { ["ftb:empowered_ice"] = 1 },
     fluidIngredients = { ["modern_industrialization:cryofluid"] = 1000, ["modern_industrialization:helium_3"] = 1000 },
-    results = {  },
-    fluidResults = { ["ftb:ice_cubes"] = 1 }
+    results = { { item = "ftb:ice_cubes", count = 1 } },
+    fluidResults = {  }
   },
   ["ftb:industrial_coolant"] = {
     name = "Industrial Coolant",
@@ -1046,8 +1036,8 @@
     totalCount = 1,
     ingredients = { ["minecraft:paper"] = 1 },
     fluidIngredients = { ["modern_industrialization:synthetic_oil"] = 100 },
-    results = {  },
-    fluidResults = { ["modern_industrialization:rubber_sheet"] = 1 }
+    results = { { item = "modern_industrialization:rubber_sheet", count = 1 } },
+    fluidResults = {  }
   },
   ["modern_industrialization:rubber_sheet_2"] = {
     name = "Rubber Sheet #2",
@@ -1056,8 +1046,8 @@
     totalCount = 1,
     ingredients = { ["minecraft:paper"] = 1 },
     fluidIngredients = { ["modern_industrialization:synthetic_rubber"] = 100 },
-    results = {  },
-    fluidResults = { ["modern_industrialization:rubber_sheet"] = 8 }
+    results = { { item = "modern_industrialization:rubber_sheet", count = 8 } },
+    fluidResults = {  }
   },
   ["modern_industrialization:silver_cable"] = {
     name = "Silver Cable",
@@ -1091,16 +1081,6 @@
   },
   ["modern_industrialization:synthetic_oil_2"] = {
     name = "Synthetic Oil #2",
-    processType = "mixing",
-    heatRequirement = "heated",
-    totalCount = 1,
-    ingredients = { ["#c:dusts/coal_coke"] = 1 },
-    fluidIngredients = { ["modern_industrialization:raw_synthetic_oil"] = 100 },
-    results = {  },
-    fluidResults = { ["modern_industrialization:synthetic_oil"] = 900 }
-  },
-  ["modern_industrialization:synthetic_oil_3"] = {
-    name = "Synthetic Oil #3",
     processType = "mixing",
     heatRequirement = "heated",
     totalCount = 1,

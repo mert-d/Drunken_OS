@@ -343,7 +343,10 @@ def parse_basin_recipe(data, installed_mods=None, process_type="mixing"):
         if isinstance(res_obj, dict) and "chance" in res_obj and idx > 0:
             if float(res_obj.get("chance") or 0.0) < 1.0:
                 continue
-        if isinstance(res_obj, dict) and ("amount" in res_obj or "fluid" in res_obj):
+        if isinstance(res_obj, dict) and (
+            "fluid" in res_obj
+            or ("amount" in res_obj and "count" not in res_obj and int(res_obj.get("amount") or 0) >= 25)
+        ):
             f_id = res_obj.get("id") or res_obj.get("fluid")
             if not f_id:
                 return None, "missing_fluid_result_id"
@@ -351,6 +354,8 @@ def parse_basin_recipe(data, installed_mods=None, process_type="mixing"):
             fluid_results[f_id] = fluid_results.get(f_id, 0) + f_amt
         else:
             item_id, item_cnt = extract_result(res_obj)
+            if isinstance(res_obj, dict) and "count" not in res_obj and "amount" in res_obj:
+                item_cnt = max(1, int(res_obj.get("amount") or 1))
             if not item_id:
                 return None, "missing_solid_result_id"
             if item_id in solid_result_index:
@@ -619,6 +624,24 @@ def discover_installed_mod_ids(mods_dir: Path):
     return mod_ids
 
 
+def dedupe_basin_by_signature(basin_raw):
+    """Later datapack/KubeJS recipes with identical process+heat+inputs override shadowed JAR recipes."""
+    by_sig = {}
+    sig_to_rid = {}
+    for rid, rec in basin_raw.items():
+        sig = (
+            rec.get("processType", "mixing"),
+            rec.get("heatRequirement", "none"),
+            tuple(sorted(rec.get("ingredients", {}).items())),
+            tuple(sorted(rec.get("fluidIngredients", {}).items())),
+        )
+        if sig in sig_to_rid:
+            del by_sig[sig_to_rid[sig]]
+        sig_to_rid[sig] = rid
+        by_sig[rid] = rec
+    return by_sig
+
+
 def extract_all_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
     stats = {
         "jars_scanned": 0,
@@ -658,7 +681,12 @@ def extract_all_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
                     world_dir / "datapacks", stats, mech_raw, seq_raw, basin_raw, max_width, max_height, installed_mods
                 )
 
-    return build_final_db(mech_raw), build_final_db(seq_raw), build_final_db(basin_raw), stats
+    return (
+        build_final_db(mech_raw),
+        build_final_db(seq_raw),
+        build_final_db(dedupe_basin_by_signature(basin_raw)),
+        stats,
+    )
 
 
 def extract_modpack_recipes(modpack_dir: Path, max_width=5, max_height=5):
