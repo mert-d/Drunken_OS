@@ -102,14 +102,6 @@ local function shortPeriph(name)
     return name:gsub("^farmersdelight:", "fd:"):gsub("^minecraft:", "mc:"):gsub("^create:", "cr:"):gsub("^ae2:", "ae2:"):gsub("^extendedae:", "eae:")
 end
 
-local function logActivity(msg, isErr)
-    local stamp = (os.date and os.date("%H:%M:%S")) or "00:00:00"
-    local line = string.format("[%s] %s%s", stamp, isErr and "HATA: " or "", tostring(msg))
-    table.insert(logLines, line)
-    if #logLines > LOG_MAX then table.remove(logLines, 1) end
-    table.insert(logBuffer, line)
-end
-
 local function flushLogs()
     if #logBuffer == 0 or not (fs and fs.open) then return end
     if fs.exists and fs.makeDir and not fs.exists("logs") then pcall(fs.makeDir, "logs") end
@@ -119,6 +111,15 @@ local function flushLogs()
         pcall(f.close)
     end
     logBuffer = {}
+end
+
+local function logActivity(msg, isErr)
+    local stamp = (os.date and os.date("%H:%M:%S")) or "00:00:00"
+    local line = string.format("[%s] %s%s", stamp, isErr and "HATA: " or "", tostring(msg))
+    table.insert(logLines, line)
+    if #logLines > LOG_MAX then table.remove(logLines, 1) end
+    table.insert(logBuffer, line)
+    if isErr then flushLogs() end
 end
 
 local function openBestModem()
@@ -1467,19 +1468,28 @@ local function main()
     local pollTimer = os.startTimer(pollInterval)
     local tickCounter = 0
 
+    local function rearmPollTimer(delay)
+        if pollTimer and os.cancelTimer then pcall(os.cancelTimer, pollTimer) end
+        pollTimer = os.startTimer(delay or pollInterval)
+    end
+
+    local function runKitchenStep()
+        local okStep, stepRes = pcall(kitchen.step, kitchen)
+        if not okStep then
+            kitchen.lastError = tostring(stepRes)
+            logActivity("Step hatasi: " .. tostring(stepRes), true)
+        elseif type(stepRes) == "table" and stepRes.finished and #stepRes.finished > 0 then
+            for _, fin in ipairs(stepRes.finished) do
+                logActivity(string.format("[%s] %s -> %s", fin.dest, fin.recipe, fin.station))
+            end
+        end
+    end
+
     while true do
         local ev, p1, p2, p3 = os.pullEvent()
 
         if ev == "timer" and p1 == pollTimer then
-            local okStep, stepRes = pcall(kitchen.step, kitchen)
-            if not okStep then
-                kitchen.lastError = tostring(stepRes)
-                logActivity("Step hatasi: " .. tostring(stepRes), true)
-            elseif type(stepRes) == "table" and stepRes.finished and #stepRes.finished > 0 then
-                for _, fin in ipairs(stepRes.finished) do
-                    logActivity(string.format("[%s] %s -> %s", fin.dest, fin.recipe, fin.station))
-                end
-            end
+            runKitchenStep()
 
             tickCounter = tickCounter + 1
             if tickCounter % 20 == 0 then
@@ -1494,7 +1504,7 @@ local function main()
             end
 
             renderAll(false)
-            pollTimer = os.startTimer(pollInterval)
+            rearmPollTimer(pollInterval)
 
         elseif ev == "rednet_message" then
             local senderId, message, proto = p1, p2, p3
@@ -1505,7 +1515,11 @@ local function main()
                     if not okH then
                         logActivity("Istek hatasi (" .. tostring(message.type) .. "): " .. tostring(errH), true)
                     end
+                    -- Yielding ME Bridge calls inside handlers can consume the pending pollTimer: dispatch immediately & re-arm!
+                    runKitchenStep()
+                    flushLogs()
                     renderAll(true)
+                    rearmPollTimer(pollInterval)
                 end
             end
 
@@ -1522,10 +1536,14 @@ local function main()
                 return
             end
             renderAll(true)
+            rearmPollTimer(pollInterval)
 
         elseif ev == "monitor_touch" then
             handleKioskTouch(p1, p2, p3)
+            runKitchenStep()
+            flushLogs()
             renderAll(true)
+            rearmPollTimer(pollInterval)
 
         elseif ev == "peripheral" or ev == "peripheral_detach" then
             cachedDisc = kitchen:discoverPeripherals()
@@ -1533,6 +1551,7 @@ local function main()
             lastKioskSig = nil
             if not rednetOpen then openBestModem() end
             renderAll(true)
+            rearmPollTimer(pollInterval)
         end
     end
 end
