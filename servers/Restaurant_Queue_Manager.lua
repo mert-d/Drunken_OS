@@ -929,7 +929,10 @@ local function buildSettingsRows()
           cycle = function(dir) kitchen.cfg.meExportTarget = cycleOption(kitchen.cfg.meExportTarget, exportOpts, dir) end },
         { label = "Cooking Pot UST",      val = shortPeriph(st.potTop),
           cycle = function(dir)
-              local v = cycleOption(st.potTop, d.cookingPots, dir)
+              local opts = {}
+              for _, x in ipairs(d.cookingPots) do table.insert(opts, x) end
+              for _, x in ipairs(d.inventories) do table.insert(opts, x) end
+              local v = cycleOption(st.potTop, opts, dir)
               st.potTop = (v ~= "") and v or nil
           end },
         { label = "Cooking Pot YAN",      val = shortPeriph(st.potSide),

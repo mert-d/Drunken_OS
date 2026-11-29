@@ -1133,8 +1133,9 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
                 self.customerReserved[sideSlots[8].name] = math.max(0, self.customerReserved[sideSlots[8].name] - 1)
             end
         end
-        -- Push up to 6 ingredients 1-by-1 into potTop slots 1..6
-        local okIng, errIng = consumeIngredientsToTarget(self, invSlots, rec.ingredients, st.potTop, 6, isCust)
+        -- Push up to 6 ingredients into potTop (if potTop is a Hopper/inventory, push without fixed 6-slot indexing)
+        local maxPotSlot = nameOrTypeContains(st.potTop, "cooking_pot") and 6 or nil
+        local okIng, errIng = consumeIngredientsToTarget(self, invSlots, rec.ingredients, st.potTop, maxPotSlot, isCust)
         if not okIng then return false, "Pot malzemesi itilemedi: " .. tostring(errIng) end
 
         self.stationJobs.cooking_pot = {
@@ -1417,11 +1418,12 @@ function KitchenCore:step()
                 local custPool = {}
                 for k, v in pairs(inCounts) do custPool[k] = v end
                 if canMatchFromPool(self, task.recipe, custPool) then
-                    local okStart = self:startStationJob(task.recipe, task.dest, task.orderId, inSlots)
+                    local okStart, errStart = self:startStationJob(task.recipe, task.dest, task.orderId, inSlots)
                     if okStart then
                         table.remove(self.taskQueue, idx)
                         inCounts, inSlots = self:getInventoryCounts(self.cfg.inputName)
                     else
+                        if errStart then self.lastError = errStart end
                         idx = idx + 1
                     end
                 else
