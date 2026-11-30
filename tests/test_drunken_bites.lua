@@ -452,6 +452,48 @@ local okAll, errAll = pcall(function()
         assert_eq(env.countInInv("minecraft:barrel_customer", "minecraft:mushroom_stew"), 0, "No AE2 items leaked into Customer Barrel")
         assert_eq(env.countInInv("ae2:pattern_provider_0", "farmersdelight:beef_patty"), 0, "No Customer items leaked into AE2 Provider")
     end
+
+    -- 5. Availability Pass, Recursive Craftability, Missing Ingredients & Menu Filtering
+    do
+        local env, kitchen = createKitchenEnv()
+        env.meStock = {
+            ["minecraft:brown_mushroom"]  = 1,
+            ["minecraft:red_mushroom"]    = 1,
+            ["minecraft:bowl"]            = 2,
+            ["minecraft:beef"]            = 1,
+            ["farmersdelight:wheat_dough"] = 1,
+            ["farmersdelight:tomato"]     = 2,
+            ["farmersdelight:iron_knife"] = 1,
+        }
+        kitchen:refreshAvailability(true)
+        assert_true(kitchen.availabilityKnown == true, "Availability pass marked availabilityKnown=true")
+        assert_eq(kitchen:isRecipeAvailable("minecraft:mushroom_stew"), true, "Mushroom Stew available from ME stock")
+        assert_eq(kitchen:isRecipeAvailable("farmersdelight:pasta_with_meatballs"), true, "Pasta With Meatballs available via recursive sub-recipes")
+        assert_eq(kitchen:isRecipeAvailable("farmersdelight:beef_stew"), false, "Beef Stew unavailable when carrot/potato missing")
+
+        local missStr = table.concat((kitchen.availability["farmersdelight:beef_stew"] and kitchen.availability["farmersdelight:beef_stew"].missing) or {}, ",")
+        assert_true(missStr:find("carrot", 1, true) ~= nil, "Beef Stew missing list includes carrot (got: " .. missStr .. ")")
+        assert_true(missStr:find("potato", 1, true) ~= nil, "Beef Stew missing list includes potato (got: " .. missStr .. ")")
+
+        local filteredMenu = kitchen:getMenuItems({ onlyAvailable = true })
+        local foundBeefStewFiltered, foundMushroomFiltered = false, false
+        for _, e in ipairs(filteredMenu) do
+            if e.type == "item" then
+                if e.id == "farmersdelight:beef_stew" then foundBeefStewFiltered = true end
+                if e.id == "minecraft:mushroom_stew" then foundMushroomFiltered = true end
+            end
+        end
+        assert_eq(foundBeefStewFiltered, false, "Unavailable Beef Stew hidden from filtered customer menu")
+        assert_eq(foundMushroomFiltered, true, "Craftable Mushroom Stew shown in filtered customer menu")
+
+        local fullMenu = kitchen:getMenuItems()
+        local foundBeefStewFull = false
+        for _, e in ipairs(fullMenu) do
+            if e.type == "item" and e.id == "farmersdelight:beef_stew" then foundBeefStewFull = true end
+        end
+        assert_eq(foundBeefStewFull, true, "Unfiltered menu still contains Beef Stew for admin editor")
+        assert_eq(kitchen._availKnife, nil, "_availKnife reset cleanly after refreshAvailability")
+    end
 end)
 
 restoreGlobals()

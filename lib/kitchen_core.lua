@@ -45,9 +45,11 @@ KitchenCore.DEFAULT_CONFIG = {
         smokerTop     = nil, -- Optional Vanilla/Fast Smoker TOP modem (slot 1 raw food)
         smokerBottom  = nil  -- Optional Vanilla/Fast Smoker BOTTOM modem (slot 3 cooked food)
     },
-    pollRate         = 0.25,
-    stationTimeout   = 30.0,
-    rednetEnabled    = true
+    pollRate            = 0.25,
+    stationTimeout      = 30.0,
+    rednetEnabled       = true,
+    hideUnavailable     = true,
+    availabilityRefresh = 10
 }
 
 local COMMON_FOOD_TAG_ALIASES = {
@@ -267,6 +269,13 @@ local function isCardinalDir(s)
     return false
 end
 
+local function shortItemName(m)
+    local s = tostring(m or "?"):gsub("^#", "")
+    s = s:gsub("^[%w_]+:", ""):gsub("^crops/", ""):gsub("^foods/", ""):gsub("^tools/", ""):gsub("^drinks/", "")
+    return s
+end
+KitchenCore.shortItemName = shortItemName
+
 local function normalizeKitchenRecipe(rawKey, rec)
     if type(rec) ~= "table" or type(rec.ingredients) ~= "table" then return nil, nil end
     local rKey = tostring(rawKey or rec.result or rec.name or "")
@@ -337,6 +346,11 @@ function KitchenCore.new(opts)
     self.rednetModemName = nil
     self.lastHeartbeatClock = -999
     self.heartbeatInterval = 10.0
+
+    self.availability = {}
+    self.availabilityKnown = false
+    self.availabilityAt = -999
+    self._availKnife = nil
 
     if opts.autoLoad ~= false then
         self:loadConfig()
@@ -458,12 +472,13 @@ function KitchenCore:getSortedRecipes()
     return list
 end
 
-function KitchenCore:getMenuItems()
+function KitchenCore:getMenuItems(opts)
+    local onlyAvail = opts and opts.onlyAvailable and (self.cfg.hideUnavailable ~= false)
     local byCat = {}
     local catOrder = { "Ana Yemekler", "Corba & Yahni", "Izgara & Tutsu", "Icecek & Tatli", "Tatli & Dilim", "Hazirlik (Kesme)" }
     local seenCats = {}
     for _, rec in pairs(self.recipes) do
-        if rec.onMenu then
+        if rec.onMenu and (not onlyAvail or self:isRecipeAvailable(rec.key)) then
             local c = rec.category or "Ana Yemekler"
             if not byCat[c] then
                 byCat[c] = {}
@@ -858,15 +873,20 @@ function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOu
     for _ = 1, runs do
         -- Ensure Knife is in Deployer or ME for cutting_board
         if rec.station == "cutting_board" then
-            local depName = self.cfg.stations and self.cfg.stations.knifeDeployer
-            local _, depSlots = self:getInventoryCounts(depName)
-            local hasKnife = (depSlots[1] ~= nil and depSlots[1].count > 0)
-            if not hasKnife then
-                local _, inSlots = self:getInventoryCounts(self.cfg.inputName)
-                self:cacheInventoryTags(self.cfg.inputName, inSlots)
-                for _, inf in pairs(inSlots) do
-                    if self:itemMatchesMatcher(inf.name, "#c:tools/knife") then
-                        hasKnife = true; break
+            local hasKnife
+            if self._availKnife ~= nil then
+                hasKnife = self._availKnife
+            else
+                local depName = self.cfg.stations and self.cfg.stations.knifeDeployer
+                local _, depSlots = self:getInventoryCounts(depName)
+                hasKnife = (depSlots[1] ~= nil and depSlots[1].count > 0)
+                if not hasKnife then
+                    local _, inSlots = self:getInventoryCounts(self.cfg.inputName)
+                    self:cacheInventoryTags(self.cfg.inputName, inSlots)
+                    for _, inf in pairs(inSlots) do
+                        if self:itemMatchesMatcher(inf.name, "#c:tools/knife") then
+                            hasKnife = true; break
+                        end
                     end
                 end
             end
@@ -945,6 +965,157 @@ function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOu
         })
     end
     return true, nil
+end
+
+function KitchenCore:listMissingForRecipe(rec, pool, fallbackErr)
+    local missing = {}
+    local seen = {}
+    local function addMiss(s)
+        if type(s) == "string" and s ~= "" and not seen[s] then
+            seen[s] = true
+            table.insert(missing, s)
+        end
+    end
+
+    if not self:isStationReady(rec.station) then
+        local stNames = {
+            cooking_pot   = "Cooking Pot",
+            cutting_board = "Kesme Tahtasi",
+            smoking       = "Smoker"
+        }
+        addMiss("Istasyon: " .. (stNames[rec.station] or tostring(rec.station)))
+    end
+
+    local sim = deepCopy(pool or {})
+    if rec.container and rec.container ~= "" then
+        local _, cRem = pickFromPool(self, sim, rec.container, 1)
+        if cRem > 0 then
+            addMiss(shortItemName(rec.container))
+        end
+    end
+
+    if rec.station == "cutting_board" and self._availKnife == false then
+        local _, kRem = pickFromPool(self, deepCopy(sim), "#c:tools/knife", 1)
+        if kRem > 0 then
+            addMiss("bicak")
+        end
+    end
+
+    local ingKeys = {}
+    for m in pairs(rec.ingredients) do table.insert(ingKeys, m) end
+    table.sort(ingKeys)
+    for _, matcher in ipairs(ingKeys) do
+        local cnt = rec.ingredients[matcher]
+        local _, rem = pickFromPool(self, sim, matcher, cnt)
+        if rem > 0 then
+            local resolvedSub = false
+            for _, sub in ipairs(self:findRecipesProducing(matcher)) do
+                if self:isStationReady(sub.station) and self:planCustomerRecipe(sub, rem, deepCopy(sim), {}, {}, 1) then
+                    resolvedSub = true
+                    break
+                end
+            end
+            if not resolvedSub then
+                addMiss((rem > 1 and (rem .. "x ") or "") .. shortItemName(matcher))
+            end
+        end
+    end
+
+    if #missing == 0 and fallbackErr then
+        addMiss(fallbackErr)
+    end
+    return missing
+end
+
+function KitchenCore:refreshAvailability(force)
+    local now = safeClock()
+    local interval = tonumber(self.cfg.availabilityRefresh) or 10
+    if not force and self.availabilityKnown and (now - self.availabilityAt) < interval then
+        local readyCnt, missingCnt = 0, 0
+        for _, rec in pairs(self.recipes) do
+            if rec.onMenu then
+                if self:isRecipeAvailable(rec.key) then readyCnt = readyCnt + 1 else missingCnt = missingCnt + 1 end
+            end
+        end
+        return readyCnt, missingCnt
+    end
+
+    local stock, _, meOk = self:getMeStock()
+    local pool = deepCopy(stock)
+    if not meOk then
+        local inCounts, _, _, inOk = self:getInventoryCounts(self.cfg.inputName)
+        if not inOk then
+            self.availabilityKnown = false
+            self.availability = {}
+            self.availabilityAt = now
+            return 0, 0
+        end
+        for iname, cnt in pairs(inCounts) do
+            local free = math.max(0, cnt - (self.customerReserved[iname] or 0))
+            if free > 0 then pool[iname] = (pool[iname] or 0) + free end
+        end
+    end
+
+    -- Compute knife presence once per pass so cutting_board checks do no per-recipe peripheral calls
+    local knifeFound = false
+    local depName = self.cfg.stations and self.cfg.stations.knifeDeployer
+    if type(depName) == "string" and depName ~= "" and isPeriphPresent(depName) then
+        local _, depSlots = self:getInventoryCounts(depName)
+        if depSlots[1] and depSlots[1].count > 0 then knifeFound = true end
+    end
+    if not knifeFound and type(self.cfg.inputName) == "string" and self.cfg.inputName ~= "" and isPeriphPresent(self.cfg.inputName) then
+        local _, inSlots = self:getInventoryCounts(self.cfg.inputName)
+        self:cacheInventoryTags(self.cfg.inputName, inSlots)
+        for _, inf in pairs(inSlots) do
+            if self:itemMatchesMatcher(inf.name, "#c:tools/knife") then knifeFound = true; break end
+        end
+    end
+    if not knifeFound then
+        for itemName, cnt in pairs(pool) do
+            if cnt > 0 and self:itemMatchesMatcher(itemName, "#c:tools/knife") then
+                knifeFound = true; break
+            end
+        end
+    end
+
+    self._availKnife = knifeFound
+    local result = {}
+    local readyCnt, missingCnt = 0, 0
+    local okLoop, loopErr = pcall(function()
+        for key, rec in pairs(self.recipes) do
+            if self.cfg.useMeStockFirst and meOk and (stock[rec.result] or 0) > 0 then
+                result[key] = { ok = true, fromStock = true }
+                if rec.onMenu then readyCnt = readyCnt + 1 end
+            else
+                local okPlan, errPlan = self:planCustomerRecipe(rec, 1, deepCopy(pool), {}, {}, 0)
+                if okPlan then
+                    result[key] = { ok = true }
+                    if rec.onMenu then readyCnt = readyCnt + 1 end
+                else
+                    result[key] = { ok = false, missing = self:listMissingForRecipe(rec, pool, errPlan) }
+                    if rec.onMenu then missingCnt = missingCnt + 1 end
+                end
+            end
+        end
+    end)
+    self._availKnife = nil
+    if not okLoop then
+        self.availabilityKnown = false
+        self.availability = {}
+        self.availabilityAt = safeClock()
+        error(loopErr)
+    end
+
+    self.availability = result
+    self.availabilityKnown = true
+    self.availabilityAt = safeClock()
+    return readyCnt, missingCnt
+end
+
+function KitchenCore:isRecipeAvailable(key)
+    if not self.availabilityKnown then return true end
+    local a = self.availability[key]
+    return (a == nil) or (a.ok == true)
 end
 
 function KitchenCore:enqueueCustomerOrder(orderSpec)

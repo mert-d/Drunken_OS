@@ -242,7 +242,11 @@ end
 local handlers = {}
 
 function handlers.get_menu(senderId)
-    local menu = kitchen:getMenuItems()
+    local nowClk = os.clock and os.clock() or 0
+    if not kitchen.availabilityKnown or (nowClk - (kitchen.availabilityAt or -999)) > 5 then
+        pcall(kitchen.refreshAvailability, kitchen, false)
+    end
+    local menu = kitchen:getMenuItems({ onlyAvailable = true })
     if kitchen.cfg.freeMode then
         for _, entry in ipairs(menu) do
             if entry.type == "item" then entry.price = 0 end
@@ -279,6 +283,10 @@ function handlers.place_order(senderId, message)
         local rec = kitchen.recipes[line.id]
         if not rec or not rec.onMenu then
             rednet.send(senderId, { type = "order_rejected", reason = "Menude yok: " .. tostring(line.id) }, RESTAURANT_PROTOCOL)
+            return
+        end
+        if kitchen.cfg.hideUnavailable ~= false and not kitchen:isRecipeAvailable(line.id) then
+            rednet.send(senderId, { type = "order_rejected", reason = "Su an hazirlanamiyor: " .. tostring(rec.name) }, RESTAURANT_PROTOCOL)
             return
         end
         local qty = math.max(1, math.floor(tonumber(line.qty) or 1))
@@ -436,7 +444,7 @@ local function drawCustomerMonitor(force)
 
     local mw, mh = mon.getSize()
     local items = {}
-    for _, e in ipairs(kitchen:getMenuItems()) do
+    for _, e in ipairs(kitchen:getMenuItems({ onlyAvailable = true })) do
         if e.type == "item" then table.insert(items, e) end
     end
 
@@ -452,6 +460,8 @@ local function drawCustomerMonitor(force)
         monName, tostring(mw), tostring(mh), tostring(kioskPage),
         tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
         tostring(kitchen.cfg.customerMonScale or 0.5),
+        tostring(kitchen.cfg.hideUnavailable ~= false),
+        tostring(kitchen.availabilityAt or 0),
         tostring(#items), table.concat(orderStates, ","), activeNotice
     }, "|")
     if not force and kioskSig == lastKioskSig then
@@ -509,36 +519,43 @@ local function drawCustomerMonitor(force)
     end
 
     -- Menu Rows
-    local startIdx = (kioskPage - 1) * perPage + 1
-    for row = 0, perPage - 1 do
-        local it = items[startIdx + row]
-        local y = listStart + row
-        if it and y <= listEnd then
-            local rowBg = (row % 2 == 0) and colors.black or colors.gray
-            target.setBackgroundColor(rowBg)
-            target.setCursorPos(1, y)
-            target.write(string.rep(" ", mw))
+    if #items == 0 then
+        target.setBackgroundColor(colors.black)
+        target.setTextColor(colors.lightGray)
+        target.setCursorPos(2, listStart)
+        target.write(padRight("(Su an menude hazir yemek yok)", mw - 2))
+    else
+        local startIdx = (kioskPage - 1) * perPage + 1
+        for row = 0, perPage - 1 do
+            local it = items[startIdx + row]
+            local y = listStart + row
+            if it and y <= listEnd then
+                local rowBg = (row % 2 == 0) and colors.black or colors.gray
+                target.setBackgroundColor(rowBg)
+                target.setCursorPos(1, y)
+                target.write(string.rep(" ", mw))
 
-            if kitchen.cfg.freeMode then
-                local btn = "[SIPARIS]"
-                local maxName = math.max(8, mw - #btn - 4)
-                target.setCursorPos(2, y)
-                target.setTextColor(colors.white)
-                target.write(padRight(it.name, maxName))
-                target.setCursorPos(math.max(2, mw - #btn), y)
-                target.setBackgroundColor(colors.green)
-                target.setTextColor(colors.white)
-                target.write(btn)
-                table.insert(kioskHitMap, { y = y, action = "order", recipeKey = it.id, name = it.name })
-            else
-                local priceTag = "$" .. tostring(it.price)
-                local maxName = math.max(8, mw - #priceTag - 4)
-                target.setCursorPos(2, y)
-                target.setTextColor(colors.white)
-                target.write(padRight(it.name, maxName))
-                target.setCursorPos(math.max(2, mw - #priceTag), y)
-                target.setTextColor(colors.yellow)
-                target.write(priceTag)
+                if kitchen.cfg.freeMode then
+                    local btn = "[SIPARIS]"
+                    local maxName = math.max(8, mw - #btn - 4)
+                    target.setCursorPos(2, y)
+                    target.setTextColor(colors.white)
+                    target.write(padRight(it.name, maxName))
+                    target.setCursorPos(math.max(2, mw - #btn), y)
+                    target.setBackgroundColor(colors.green)
+                    target.setTextColor(colors.white)
+                    target.write(btn)
+                    table.insert(kioskHitMap, { y = y, action = "order", recipeKey = it.id, name = it.name })
+                else
+                    local priceTag = "$" .. tostring(it.price)
+                    local maxName = math.max(8, mw - #priceTag - 4)
+                    target.setCursorPos(2, y)
+                    target.setTextColor(colors.white)
+                    target.write(padRight(it.name, maxName))
+                    target.setCursorPos(math.max(2, mw - #priceTag), y)
+                    target.setTextColor(colors.yellow)
+                    target.write(priceTag)
+                end
             end
         end
     end
@@ -606,6 +623,25 @@ local function drawCustomerMonitor(force)
     if isBuf then target.setVisible(true) end
 end
 
+local function getMenuStockSummary()
+    local readyCnt, missingCnt = 0, 0
+    local missingList = {}
+    for _, rec in pairs(kitchen.recipes or {}) do
+        if rec.onMenu then
+            if kitchen:isRecipeAvailable(rec.key) then
+                readyCnt = readyCnt + 1
+            else
+                missingCnt = missingCnt + 1
+                local av = kitchen.availability and kitchen.availability[rec.key]
+                local miss = (av and av.missing) or {}
+                table.insert(missingList, { name = rec.name or rec.key, missing = miss })
+            end
+        end
+    end
+    table.sort(missingList, function(a, b) return a.name < b.name end)
+    return readyCnt, missingCnt, missingList
+end
+
 local function drawKitchenMonitor(force, st)
     local monName = getKitchenMonitorName()
     if not monName then return end
@@ -637,6 +673,7 @@ local function drawKitchenMonitor(force, st)
         tostring(st.inputCount), tostring(st.customerCount), tostring(st.queuedTasks),
         tostring(kitchen.totalCustomerDishes), tostring(kitchen.totalAutocraftDishes),
         tostring(kitchen.lastAction), tostring(kitchen.lastError),
+        tostring(kitchen.availabilityAt or 0),
         tostring(#logLines), tostring(logLines[#logLines] or ""),
         table.concat(ordParts, ",")
     }, "|")
@@ -739,12 +776,13 @@ local function drawKitchenMonitor(force, st)
         end
 
         target.setCursorPos(rx, 3); target.setTextColor(colors.yellow); target.write(padRight("GELEN SIPARISLER", rw))
+        local curY = 4
         if #orderHistory == 0 then
-            target.setCursorPos(rx, 4)
+            target.setCursorPos(rx, curY)
             target.setTextColor(colors.lightGray)
             target.write(padRight("(Bekleyen siparis yok)", rw))
+            curY = curY + 1
         else
-            local curY = 4
             for _, oid in ipairs(orderHistory) do
                 if curY > bodyBottom then break end
                 local o = activeOrders[oid]
@@ -762,6 +800,31 @@ local function drawKitchenMonitor(force, st)
                         target.write(padRight("  " .. o.summary, rw))
                         curY = curY + 1
                     end
+                end
+            end
+        end
+
+        local missStart = curY + 1
+        if (bodyBottom - missStart + 1) >= 2 and kitchen.availabilityKnown then
+            local _, missingCnt, missingList = getMenuStockSummary()
+            target.setCursorPos(rx, missStart)
+            target.setTextColor(colors.orange)
+            target.write(padRight(string.format("EKSIK MALZEMELI YEMEKLER (%d)", missingCnt), rw))
+            local rowY = missStart + 1
+            if missingCnt == 0 then
+                if rowY <= bodyBottom then
+                    target.setCursorPos(rx, rowY)
+                    target.setTextColor(colors.lime)
+                    target.write(padRight("(Tum menu hazir)", rw))
+                end
+            else
+                for _, entry in ipairs(missingList) do
+                    if rowY > bodyBottom then break end
+                    local mStr = (#entry.missing > 0) and table.concat(entry.missing, ", ") or "stok yok"
+                    target.setCursorPos(rx, rowY)
+                    target.setTextColor(colors.lightGray)
+                    target.write(padRight(entry.name .. ": " .. mStr, rw))
+                    rowY = rowY + 1
                 end
             end
         end
@@ -1001,6 +1064,8 @@ local function buildSettingsRows()
           cycle = function() kitchen.cfg.freeMode = not kitchen.cfg.freeMode end },
         { label = "Once ME Hazir Stok",   val = kitchen.cfg.useMeStockFirst and "EVET" or "HAYIR (Hep Pisir)",
           cycle = function() kitchen.cfg.useMeStockFirst = not kitchen.cfg.useMeStockFirst end },
+        { label = "Eksik Yemekleri Gizle", val = (kitchen.cfg.hideUnavailable ~= false) and "EVET" or "HAYIR",
+          cycle = function() kitchen.cfg.hideUnavailable = (kitchen.cfg.hideUnavailable == false); lastKioskSig = nil end },
         { label = "Restoran Adi",         val = tostring(kitchen.cfg.restaurantName or ""), editField = "restaurantName" },
         { label = "Banka Sahibi (Owner)", val = tostring(kitchen.cfg.ownerUsername or ""),  editField = "ownerUsername" },
     }
@@ -1110,8 +1175,20 @@ local function drawMainView(w, h, st)
     term.setTextColor(colors.cyan)
     term.write(padRight("Son: " .. tostring(kitchen.lastAction or "-"), leftW))
 
-    -- Vertical Divider
     local bodyBottom = h - 3
+    if 15 <= bodyBottom then
+        term.setCursorPos(2, 15)
+        if not kitchen.availabilityKnown then
+            term.setTextColor(theme.warn)
+            term.write(padRight("Menu: stok bilinmiyor", leftW))
+        else
+            local readyCnt, missingCnt = getMenuStockSummary()
+            term.setTextColor(missingCnt > 0 and theme.warn or theme.ok)
+            term.write(padRight(string.format("Menu: %d hazir / %d eksik", readyCnt, missingCnt), leftW))
+        end
+    end
+
+    -- Vertical Divider
     for ry = 2, bodyBottom do
         term.setCursorPos(midX, ry)
         term.setTextColor(colors.gray)
@@ -1189,7 +1266,7 @@ local function drawMenuEditor(w, h)
     local fTxt = (menuFilter ~= "") and ("Filtre: '" .. menuFilter .. "' ([F] Degistir)") or "Tumu Gosteriliyor ([F] Ara)"
     term.write(padRight(" " .. fTxt, w))
 
-    local vis = h - 4
+    local vis = h - 5
     if #list == 0 then
         menuSel = 1; menuScroll = 0
     else
@@ -1206,29 +1283,71 @@ local function drawMenuEditor(w, h)
         local r = list[idx]
         term.setCursorPos(1, y)
         if r then
-            if idx == menuSel then
+            local isSel = (idx == menuSel)
+            local av = kitchen.availability and kitchen.availability[r.key]
+            local availMark, availCol
+            if not kitchen.availabilityKnown or av == nil then
+                availMark = "?"
+                availCol = theme.muted
+            elseif av.ok then
+                availMark = "+"
+                availCol = theme.ok
+            else
+                availMark = "!"
+                availCol = theme.err
+            end
+
+            if isSel then
                 term.setBackgroundColor(theme.selBg)
                 term.setTextColor(theme.selTxt)
             else
                 term.setBackgroundColor(theme.bg)
                 term.setTextColor(r.onMenu and theme.text or theme.muted)
             end
+            term.write(string.rep(" ", w))
             local mark = r.onMenu and "[X]" or "[ ]"
             local stTag = stShort[r.station] or "???"
             local priceStr = string.format("$%d", r.price)
-            local nameLen = math.max(8, w - 18)
-            local rowTxt = string.format(" %s [%s] %s %5s", mark, stTag, padRight(r.name, nameLen), priceStr)
-            term.write(padRight(rowTxt, w))
+            local nameLen = math.max(8, w - 20)
+
+            term.setCursorPos(2, y)
+            term.write(mark .. " ")
+            term.setTextColor(isSel and theme.selTxt or availCol)
+            term.write(availMark)
+            term.setTextColor(isSel and theme.selTxt or (r.onMenu and theme.text or theme.muted))
+            term.write(string.format(" [%s] %s %5s", stTag, padRight(r.name, nameLen), priceStr))
         else
             term.setBackgroundColor(theme.bg)
             term.write(string.rep(" ", w))
         end
     end
 
+    -- Selected Recipe Stock/Missing Status Line (Row h - 2)
+    term.setCursorPos(1, h - 2)
+    term.setBackgroundColor(colors.gray)
+    local selRec = list[menuSel]
+    if selRec and kitchen.availabilityKnown then
+        local av = kitchen.availability and kitchen.availability[selRec.key]
+        if av and not av.ok then
+            local mStr = (av.missing and #av.missing > 0) and table.concat(av.missing, ", ") or "Malzeme eksik"
+            term.setTextColor(colors.orange)
+            term.write(padRight(" Eksik: " .. mStr, w))
+        elseif av and av.fromStock then
+            term.setTextColor(colors.lime)
+            term.write(padRight(" Hazir (ME'de hazir stok)", w))
+        else
+            term.setTextColor(colors.lime)
+            term.write(padRight(" Hazir (ME stok yeterli)", w))
+        end
+    else
+        term.setTextColor(colors.lightGray)
+        term.write(padRight(selRec and " Stok durumu bilinmiyor ([R] ile tara)" or "", w))
+    end
+
     term.setBackgroundColor(theme.barBg)
     term.setTextColor(theme.barTxt)
     term.setCursorPos(1, h - 1)
-    term.write(padRight(" [Space/Enter]:Menu Ac/Kapa  [+/-]:Fiyat  [F]:Ara", w))
+    term.write(padRight(" [Space]:Ac/Kapa [+/-]:Fiyat [F]:Ara [R]:Stok", w))
     term.setCursorPos(1, h)
     term.write(padRight(" [Tab/B]:Kaydet ve Ana Ekrana Don", w))
     term.setBackgroundColor(theme.bg)
@@ -1296,6 +1415,7 @@ local function buildRenderSignature(st, w, h)
         jobSig(kitchen.stationJobs.smoking),
         tostring(kitchen.totalCustomerDishes), tostring(kitchen.totalAutocraftDishes),
         tostring(kitchen.lastAction), tostring(kitchen.lastError),
+        tostring(kitchen.availabilityAt or 0),
         tostring(#logLines), tostring(logLines[#logLines] or ""),
         tostring(#orderHistory), topOrdSig
     }
@@ -1409,6 +1529,9 @@ local function handleKey(key)
         elseif key == keys.f then
             menuFilter = promptInlineText("Tarif Ara (Bos=Tumu)", menuFilter) or ""
             menuSel = 1; menuScroll = 0
+        elseif key == keys.r then
+            pcall(kitchen.refreshAvailability, kitchen, true)
+            logActivity("Stok yeniden kontrol edildi")
         elseif key == keys.tab or key == keys.b or key == keys.backspace then
             kitchen:saveRecipes()
             viewMode = "MAIN"
@@ -1466,6 +1589,13 @@ local function main()
     local recipeCnt = #kitchen:getSortedRecipes()
     logActivity(string.format("Mutfak hazir (%d tarif yuklu).", recipeCnt))
 
+    local lastReadyCnt, lastMissingCnt = nil, nil
+    local okInitAvail, r0, m0 = pcall(kitchen.refreshAvailability, kitchen, true)
+    if okInitAvail and kitchen.availabilityKnown then
+        lastReadyCnt, lastMissingCnt = r0, m0
+        logActivity(string.format("Menu stok: %d hazir / %d eksik", r0 or 0, m0 or 0))
+    end
+
     renderAll(true)
     local pollInterval = tonumber(kitchen.cfg.pollRate) or 0.25
     local pollTimer = os.startTimer(pollInterval)
@@ -1496,6 +1626,13 @@ local function main()
             runKitchenStep()
 
             tickCounter = tickCounter + 1
+            if viewMode ~= "SETTINGS" and (tickCounter % 40 == 1) then
+                local okA, r, m = pcall(kitchen.refreshAvailability, kitchen, false)
+                if okA and kitchen.availabilityKnown and (r ~= lastReadyCnt or m ~= lastMissingCnt) then
+                    lastReadyCnt, lastMissingCnt = r, m
+                    logActivity(string.format("Menu stok: %d hazir / %d eksik", r or 0, m or 0))
+                end
+            end
             if tickCounter % 20 == 0 then
                 flushLogs()
                 -- Clean up old delivered orders after 5 minutes
