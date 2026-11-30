@@ -1477,6 +1477,7 @@ local function main()
     end
 
     local function runKitchenStep()
+        if viewMode == "SETTINGS" then return end
         local okStep, stepRes = pcall(kitchen.step, kitchen)
         if not okStep then
             kitchen.lastError = tostring(stepRes)
