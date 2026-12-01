@@ -82,8 +82,12 @@ local function createKitchenEnv()
             ["farmersdelight:cutting_board_0"]  = { slots = {}, maxSlots = 1 },
             ["create:deployer_knife"]           = { slots = {}, maxSlots = 2 },
             ["create:depot_smoke"]              = { slots = {}, maxSlots = 1 },
+            ["turtle_0"]                        = { slots = {}, maxSlots = 16 },
         },
         meStock = {},
+        meCraftable = {},
+        meCraftRequests = {},
+        rednetMessages = {},
         clockSec = 100.0,
         epochMs = 1700000000000,
     }
@@ -183,6 +187,17 @@ local function createKitchenEnv()
         getComputerID = function() return 21 end,
     }
 
+    _G.rednet = {
+        send = function(id, msg, proto)
+            table.insert(state.rednetMessages, { id = id, msg = msg, proto = proto })
+            return true
+        end,
+        broadcast = function(msg, proto)
+            table.insert(state.rednetMessages, { msg = msg, proto = proto })
+            return true
+        end,
+    }
+
     _G.peripheral = {
         getNames = function()
             local out = { "meBridge_0" }
@@ -200,6 +215,7 @@ local function createKitchenEnv()
         end,
         hasType = function(name, t)
             if name == "meBridge_0" then return t == "meBridge" or t == "me_bridge" end
+            if name == "turtle_0" and t == "turtle" then return true end
             if state.invs[name] and t == "inventory" then return true end
             return false
         end,
@@ -240,7 +256,14 @@ local function createKitchenEnv()
                     state.meStock[filter.name] = (state.meStock[filter.name] or 0) + got
                     return got
                 elseif method == "listCraftableItems" then
-                    return {}
+                    local out = {}
+                    for id, ok in pairs(state.meCraftable) do
+                        if ok then table.insert(out, { name = id }) end
+                    end
+                    return out
+                elseif method == "craftItem" then
+                    table.insert(state.meCraftRequests, args[1])
+                    return true
                 end
             end
 
@@ -493,6 +516,128 @@ local okAll, errAll = pcall(function()
         end
         assert_eq(foundBeefStewFull, true, "Unfiltered menu still contains Beef Stew for admin editor")
         assert_eq(kitchen._availKnife, nil, "_availKnife reset cleanly after refreshAvailability")
+    end
+
+    -- 6. Crafty Turtle Mystical Agriculture Essence Chain (Beef + Carrot + Potato from Essence -> Beef Stew)
+    do
+        local chefChunk, chefErr = loadfile("turtles/Chef_Turtle.lua")
+        assert_true(chefChunk ~= nil, "turtles/Chef_Turtle.lua compiles cleanly: " .. tostring(chefErr))
+
+        local env, kitchen = createKitchenEnv()
+        kitchen.cfg.stations.craftTurtle = "turtle_0"
+        kitchen:handleChefMessage(42, { type = "chef_hello", turtle_id = 42 })
+        assert_eq(kitchen.cfg.chefTurtleId, 42, "handleChefMessage paired Crafty Turtle ID #42")
+
+        env.meStock = {
+            ["mysticalagriculture:cow_essence"]    = 3,
+            ["mysticalagriculture:nature_essence"] = 6,
+            ["minecraft:bowl"]                     = 1,
+        }
+
+        kitchen:refreshAvailability(true)
+        assert_eq(kitchen:isRecipeAvailable("farmersdelight:beef_stew"), true, "Beef Stew available via Mystical Agriculture essence + Crafty Turtle")
+        assert_eq(kitchen.availability["farmersdelight:beef_stew"].viaCraft, true, "Marked viaCraft=true for essence-backed dish")
+
+        local okOrd, ordRes = kitchen:enqueueCustomerOrder({
+            id       = "ORD-ESSENCE-1",
+            customer = "MuhendizBey",
+            items    = { { id = "farmersdelight:beef_stew", qty = 1 } }
+        })
+        assert_true(okOrd, "Customer Beef Stew order planned using only essence + bowl: " .. tostring(ordRes))
+
+        -- Helper to simulate Crafty Turtle completing the current craft_turtle job into output slot 4
+        local function finishCurrentTurtleCraft(expectedItemCount, expectedYield, expectedGridSlots)
+            local job = kitchen.stationJobs.craft_turtle
+            assert_true(job ~= nil, "craft_turtle job active")
+            local tSlots = env.invs["turtle_0"].slots
+            local placed = 0
+            for _, s in ipairs(expectedGridSlots) do
+                assert_true(tSlots[s] ~= nil and tSlots[s].count == 1, "Turtle grid slot " .. s .. " loaded accurately")
+                placed = placed + 1
+            end
+            assert_eq(placed, expectedItemCount, "Exact essence count loaded into turtle 3x3 grid")
+            env.invs["turtle_0"].slots = { [4] = { name = job.recipe.result, count = expectedYield } }
+            kitchen:handleChefMessage(42, { type = "craft_done", job_id = job.jobId, ok = true })
+        end
+
+        -- Craft all 3 raw ingredients (Beef x6, Carrot x8, Potato x8) across ticks
+        for stepNum = 1, 3 do
+            kitchen:step()
+            local job = kitchen.stationJobs.craft_turtle
+            assert_true(job ~= nil, "Crafty Turtle started sub-craft #" .. stepNum)
+            if job.recipe.result == "minecraft:beef" then
+                finishCurrentTurtleCraft(3, 6, { 1, 2, 3 })
+            elseif job.recipe.result == "minecraft:carrot" then
+                finishCurrentTurtleCraft(3, 8, { 3, 5, 6 })
+            elseif job.recipe.result == "minecraft:potato" then
+                finishCurrentTurtleCraft(3, 8, { 5, 6, 7 })
+            else
+                error("Unexpected turtle sub-craft: " .. tostring(job.recipe.result))
+            end
+        end
+
+        -- Next tick collects last turtle output and immediately loads Cooking Pot for Beef Stew!
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cooking_pot ~= nil, "Cooking Pot started final Beef Stew from essence-crafted ingredients")
+        assert_eq(kitchen.stationJobs.cooking_pot.recipe.result, "farmersdelight:beef_stew", "Cooking Pot is cooking Beef Stew")
+
+        -- Finish Cooking Pot -> Customer Barrel + surplus return to ME
+        env.invs["farmersdelight:cooking_pot_top"].slots = {}
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "farmersdelight:beef_stew", count = 1 }
+        kitchen:step()
+
+        assert_eq(env.countInInv("minecraft:barrel_customer", "farmersdelight:beef_stew"), 1, "Essence Beef Stew delivered to Customer Barrel")
+        assert_eq(env.meStock["minecraft:beef"], 5, "Surplus 5x raw beef returned cleanly to ME")
+        assert_eq(env.meStock["minecraft:carrot"], 7, "Surplus 7x carrot returned cleanly to ME")
+        assert_eq(env.meStock["minecraft:potato"], 7, "Surplus 7x potato returned cleanly to ME")
+    end
+
+    -- 7. AE2 meBridge.craftItem Fallback (No Crafty Turtle Connected)
+    do
+        local env, kitchen = createKitchenEnv()
+        kitchen.cfg.stations.craftTurtle = nil -- No Crafty Turtle connected
+        kitchen.cfg.useMeAutocraft = true
+        env.meStock = {
+            ["minecraft:brown_mushroom"] = 1,
+            ["minecraft:red_mushroom"]   = 1,
+        }
+        env.meCraftable = {
+            ["minecraft:bowl"] = true, -- Missing bowl is AE2-autocraftable!
+        }
+
+        kitchen:refreshAvailability(true)
+        assert_eq(kitchen:isRecipeAvailable("minecraft:mushroom_stew"), true, "Mushroom Stew available via AE2 autocraft fallback for bowl")
+        assert_eq(kitchen.availability["minecraft:mushroom_stew"].viaMeCraft, true, "Marked viaMeCraft=true")
+
+        local okOrd, ordRes = kitchen:enqueueCustomerOrder({
+            id       = "ORD-AE2-CRAFT-1",
+            customer = "MuhendizBey",
+            items    = { { id = "minecraft:mushroom_stew", qty = 1 } }
+        })
+        assert_true(okOrd, "Customer order accepted while bowl is AE2-autocrafted: " .. tostring(ordRes))
+        assert_eq(#env.meCraftRequests, 1, "meBridge.craftItem called for missing bowl")
+        assert_eq(env.meCraftRequests[1].name, "minecraft:bowl", "craftItem requested minecraft:bowl")
+        assert_eq(#kitchen.pendingMeExports, 1, "Waiting non-blockingly in pendingMeExports for bowl")
+
+        -- Step while bowl is not finished yet -> Cooking Pot does not start prematurely
+        env.clockSec = 102.0
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cooking_pot == nil, "Cooking Pot waits patiently until AE2 finishes bowl")
+
+        -- Simulate AE2 finishing crafting 1x bowl into ME stock
+        env.meStock["minecraft:bowl"] = 1
+        env.clockSec = 104.0
+        kitchen:step()
+        assert_eq(#kitchen.pendingMeExports, 0, "pendingMeExports cleared once bowl exported from ME")
+        assert_true(kitchen.stationJobs.cooking_pot ~= nil, "Cooking Pot started Mushroom Stew immediately after AE2 delivered bowl")
+
+        -- Finish Cooking Pot -> Customer Barrel
+        env.invs["farmersdelight:cooking_pot_top"].slots = {}
+        env.invs["farmersdelight:cooking_pot_side"].slots[8] = nil
+        env.invs["farmersdelight:cooking_pot_side"].slots[9] = { name = "minecraft:mushroom_stew", count = 1 }
+        kitchen:step()
+        assert_eq(env.countInInv("minecraft:barrel_customer", "minecraft:mushroom_stew"), 1, "AE2-assisted Mushroom Stew delivered to Customer Barrel")
     end
 end)
 

@@ -16,6 +16,7 @@ KitchenCore.DEFAULT_RECIPES_PATHS = {
     "data/kitchen_recipes_default.db"
 }
 KitchenCore.BASE_BUS_PROTOCOL = "DRUNKEN_BASE_BUS"
+KitchenCore.CHEF_PROTOCOL = "Drunken_Chef_v1"
 KitchenCore.NODE_TYPE = "DRUNKEN_BITES_KITCHEN"
 KitchenCore.ME_TYPES = { "me_bridge", "meBridge", "advancedperipherals:me_bridge" }
 KitchenCore.CARDINAL_DIRS = { "north", "south", "east", "west", "up", "down" }
@@ -26,6 +27,9 @@ KitchenCore.DEFAULT_CONFIG = {
     ownerUsername    = "admin",
     freeMode         = false,
     useMeStockFirst  = true,
+    useMeAutocraft   = true,
+    meCraftTimeout   = 45.0,
+    chefTurtleId     = nil,
     inputName        = "",   -- Kitchen staging / AE2 input barrel (also catches Cutting Board drops if magnetized)
     collectorName    = nil,  -- Optional separate collector barrel under Cutting Board (defaults to inputName)
     customerBarrel   = "",   -- Customer Pickup / Counter Barrel
@@ -43,7 +47,8 @@ KitchenCore.DEFAULT_CONFIG = {
         knifeDeployer = nil, -- Wired Modem on Create Deployer holding Knife above Cutting Board
         smokeDepot    = nil, -- Wired Modem on Create Bulk Smoke Depot (Encased Fan + Campfire)
         smokerTop     = nil, -- Optional Vanilla/Fast Smoker TOP modem (slot 1 raw food)
-        smokerBottom  = nil  -- Optional Vanilla/Fast Smoker BOTTOM modem (slot 3 cooked food)
+        smokerBottom  = nil, -- Optional Vanilla/Fast Smoker BOTTOM modem (slot 3 cooked food)
+        craftTurtle   = nil  -- Crafty Turtle peripheral name on Wired Modem network
     },
     pollRate            = 0.25,
     stationTimeout      = 30.0,
@@ -280,7 +285,7 @@ local function normalizeKitchenRecipe(rawKey, rec)
     if type(rec) ~= "table" or type(rec.ingredients) ~= "table" then return nil, nil end
     local rKey = tostring(rawKey or rec.result or rec.name or "")
     local station = tostring(rec.station or "cooking_pot")
-    if rKey == "" or (station ~= "cooking_pot" and station ~= "cutting_board" and station ~= "smoking") then
+    if rKey == "" or (station ~= "cooking_pot" and station ~= "cutting_board" and station ~= "smoking" and station ~= "craft_turtle") then
         return nil, nil
     end
     local normIngs, calcTotal, distinct = {}, 0, 0
@@ -293,6 +298,17 @@ local function normalizeKitchenRecipe(rawKey, rec)
         end
     end
     if calcTotal == 0 then return nil, nil end
+    local normGrid = nil
+    if type(rec.grid) == "table" then
+        normGrid = {}
+        for slotK, itemV in pairs(rec.grid) do
+            local sNum = tonumber(slotK)
+            if sNum and sNum >= 1 and sNum <= 16 and type(itemV) == "string" and itemV ~= "" then
+                normGrid[sNum] = itemV
+            end
+        end
+        if next(normGrid) == nil then normGrid = nil end
+    end
     local container = (type(rec.container) == "string" and rec.container ~= "") and rec.container or ""
     return rKey, {
         key           = rKey,
@@ -306,7 +322,8 @@ local function normalizeKitchenRecipe(rawKey, rec)
         container     = container,
         totalCount    = tonumber(rec.totalCount) or calcTotal,
         distinctCount = distinct + (container ~= "" and 1 or 0),
-        ingredients   = normIngs
+        ingredients   = normIngs,
+        grid          = normGrid
     }
 end
 
@@ -351,6 +368,10 @@ function KitchenCore.new(opts)
     self.availabilityKnown = false
     self.availabilityAt = -999
     self._availKnife = nil
+    self._planCraftable = nil
+    self.pendingMeExports = {}
+    self.lastMeExportPoll = -999
+    self._craftJobSeq = 0
 
     if opts.autoLoad ~= false then
         self:loadConfig()
@@ -462,8 +483,8 @@ function KitchenCore:getSortedRecipes()
             return (a.totalCount or 0) > (b.totalCount or 0)
         end
         if a.station ~= b.station then
-            -- Prefer cooking_pot > smoking > cutting_board on exact 1-item ties in unified AE2 barrel
-            local rank = { cooking_pot = 3, smoking = 2, cutting_board = 1 }
+            -- Prefer cooking_pot > smoking > cutting_board > craft_turtle
+            local rank = { cooking_pot = 3, smoking = 2, cutting_board = 1, craft_turtle = 0 }
             return (rank[a.station] or 0) > (rank[b.station] or 0)
         end
         return tostring(a.name or "") < tostring(b.name or "")
@@ -597,6 +618,7 @@ function KitchenCore:discoverPeripherals()
         smokers = {},
         meBridges = {},
         ae2Providers = {},
+        turtles = {},
         inventories = {},
         wirelessModems = {},
         monitors = {}
@@ -616,6 +638,7 @@ function KitchenCore:discoverPeripherals()
             local isSmoker = nameOrTypeContains(name, "smoker")
             local isProvider = nameOrTypeContains(name, "pattern_provider")
             local isMe = nameOrTypeContains(name, "mebridge") or hasPeriphType(name, "meBridge") or hasPeriphType(name, "me_bridge")
+            local isTurtle = hasPeriphType(name, "turtle") or nameOrTypeContains(name, "turtle")
 
             if hasPeriphType(name, "monitor") then
                 table.insert(res.monitors, name)
@@ -624,6 +647,8 @@ function KitchenCore:discoverPeripherals()
                 if okW and isW then table.insert(res.wirelessModems, name) end
             elseif isMe then
                 table.insert(res.meBridges, name)
+            elseif isTurtle then
+                table.insert(res.turtles, name)
             elseif isPot then
                 table.insert(res.cookingPots, name)
             elseif isBoard then
@@ -753,6 +778,40 @@ function KitchenCore:importToMe(itemName, count, srcTarget)
     end
 end
 
+function KitchenCore:requestMeCraft(itemName, count)
+    local meName = self:getMeBridgeName()
+    if not meName or type(itemName) ~= "string" or itemName == "" or (tonumber(count) or 0) <= 0 then
+        return false
+    end
+    local ok, res = callPeriph(meName, "craftItem", { name = itemName, count = math.max(1, math.floor(count)) })
+    if not ok then return false end
+    if res == false or res == nil then return false end
+    return true
+end
+
+function KitchenCore:findCraftableMatch(matcher, craftableMap)
+    if type(craftableMap) ~= "table" or type(matcher) ~= "string" or matcher == "" then return nil end
+    if matcher:sub(1, 1) ~= "#" then
+        return craftableMap[matcher] and matcher or nil
+    end
+    local tagName = matcher:sub(2)
+    local aliases = COMMON_FOOD_TAG_ALIASES[tagName]
+    if aliases then
+        for _, cand in ipairs(aliases) do
+            if craftableMap[cand] then return cand end
+        end
+    end
+    local keys = {}
+    for k, v in pairs(craftableMap) do
+        if v then table.insert(keys, k) end
+    end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+        if self:itemMatchesMatcher(k, matcher) then return k end
+    end
+    return nil
+end
+
 --==============================================================================
 -- Inventory & Station Status Helpers
 --==============================================================================
@@ -802,6 +861,8 @@ function KitchenCore:isStationReady(stationType)
             return true
         end
         return isPeriphPresent(st.smokerTop) and isPeriphPresent(st.smokerBottom)
+    elseif stationType == "craft_turtle" then
+        return type(st.craftTurtle) == "string" and st.craftTurtle ~= "" and isPeriphPresent(st.craftTurtle)
     end
     return false
 end
@@ -825,7 +886,10 @@ function KitchenCore:getKitchenStatus()
         boardBusy      = (self.stationJobs.cutting_board ~= nil),
         smokerOk       = self:isStationReady("smoking"),
         smokerBusy     = (self.stationJobs.smoking ~= nil),
-        queuedTasks    = #self.taskQueue
+        turtleOk       = self:isStationReady("craft_turtle"),
+        turtleBusy     = (self.stationJobs.craft_turtle ~= nil),
+        queuedTasks    = #self.taskQueue,
+        pendingMeCount = #self.pendingMeExports
     }
 end
 
@@ -862,12 +926,19 @@ local function pickFromPool(self, pool, matcher, needed)
     return picks, needed
 end
 
-function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOut, depth)
+function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOut, depth, meCraftsOut, visited)
     depth = depth or 0
     if depth > 4 then return false, "Tarif derinligi asildi: " .. tostring(rec.name) end
+    visited = visited or {}
+    if visited[rec.key] then return false, "Dongusel tarif: " .. tostring(rec.name) end
     if not self:isStationReady(rec.station) then
         return false, "Istasyon hazir degil: " .. tostring(rec.station)
     end
+    meCraftsOut = meCraftsOut or {}
+
+    local branchVis = {}
+    for k, v in pairs(visited) do branchVis[k] = v end
+    branchVis[rec.key] = true
 
     local runs = math.max(1, math.ceil(qty / math.max(1, rec.resultCount or 1)))
     for _ = 1, runs do
@@ -908,54 +979,67 @@ function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOu
             end
         end
 
+        -- Helper to resolve a single missing item/matcher via local sub-recipes OR AE2 autocraft fallback
+        local function resolveMissingMatcher(matcher, remNeeded, errPrefix)
+            local subCandidates = self:findRecipesProducing(matcher)
+            for _, subRec in ipairs(subCandidates) do
+                if not branchVis[subRec.key] and self:isStationReady(subRec.station) then
+                    local snapPool = deepCopy(simMePool)
+                    local snapExp = deepCopy(exportsOut)
+                    local snapMe = deepCopy(meCraftsOut)
+                    local snapTasks = {}
+                    local okSub = self:planCustomerRecipe(subRec, remNeeded, snapPool, snapExp, snapTasks, depth + 1, snapMe, branchVis)
+                    if okSub then
+                        for k in pairs(simMePool) do simMePool[k] = nil end
+                        for k, v in pairs(snapPool) do simMePool[k] = v end
+                        for k in pairs(exportsOut) do exportsOut[k] = nil end
+                        for k, v in pairs(snapExp) do exportsOut[k] = v end
+                        for k in pairs(meCraftsOut) do meCraftsOut[k] = nil end
+                        for k, v in pairs(snapMe) do meCraftsOut[k] = v end
+                        for _, st in ipairs(snapTasks) do
+                            st.dest = "INTERNAL"
+                            table.insert(tasksOut, st)
+                        end
+                        local produced = math.ceil(remNeeded / math.max(1, subRec.resultCount or 1)) * (subRec.resultCount or 1)
+                        local leftover = produced - remNeeded
+                        if leftover > 0 then
+                            simMePool[subRec.result] = (simMePool[subRec.result] or 0) + leftover
+                        end
+                        return true
+                    end
+                end
+            end
+            if self.cfg.useMeAutocraft ~= false and self._planCraftable then
+                local cand = self:findCraftableMatch(matcher, self._planCraftable)
+                if cand then
+                    meCraftsOut[cand] = (meCraftsOut[cand] or 0) + remNeeded
+                    return true
+                end
+            end
+            return false, errPrefix .. tostring(matcher)
+        end
+
         -- Container (bowl / bottle / pumpkin)
         if rec.container and rec.container ~= "" then
             local cPicks, cRem = pickFromPool(self, simMePool, rec.container, 1)
-            if cRem > 0 then
-                return false, "Kap eksik: " .. tostring(rec.container)
-            end
             for _, p in ipairs(cPicks) do
                 exportsOut[p.name] = (exportsOut[p.name] or 0) + p.count
             end
+            if cRem > 0 then
+                local okCont, errCont = resolveMissingMatcher(rec.container, cRem, "Kap eksik: ")
+                if not okCont then return false, errCont end
+            end
         end
 
-        -- Ingredients (with automatic sub-recipe resolution if raw material exists!)
+        -- Ingredients (with automatic sub-recipe + Crafty Turtle + AE2 autocraft fallback!)
         for matcher, reqCnt in pairs(rec.ingredients) do
             local picks, rem = pickFromPool(self, simMePool, matcher, reqCnt)
             for _, p in ipairs(picks) do
                 exportsOut[p.name] = (exportsOut[p.name] or 0) + p.count
             end
             if rem > 0 then
-                local subCandidates = self:findRecipesProducing(matcher)
-                local resolvedSub = false
-                for _, subRec in ipairs(subCandidates) do
-                    if self:isStationReady(subRec.station) then
-                        local snapPool = deepCopy(simMePool)
-                        local snapExp = deepCopy(exportsOut)
-                        local snapTasks = {}
-                        local okSub = self:planCustomerRecipe(subRec, rem, snapPool, snapExp, snapTasks, depth + 1)
-                        if okSub then
-                            for k in pairs(simMePool) do simMePool[k] = nil end
-                            for k, v in pairs(snapPool) do simMePool[k] = v end
-                            for k in pairs(exportsOut) do exportsOut[k] = nil end
-                            for k, v in pairs(snapExp) do exportsOut[k] = v end
-                            for _, st in ipairs(snapTasks) do
-                                st.dest = "INTERNAL"
-                                table.insert(tasksOut, st)
-                            end
-                            local produced = math.ceil(rem / math.max(1, subRec.resultCount or 1)) * (subRec.resultCount or 1)
-                            local leftover = produced - rem
-                            if leftover > 0 then
-                                simMePool[subRec.result] = (simMePool[subRec.result] or 0) + leftover
-                            end
-                            resolvedSub = true
-                            break
-                        end
-                    end
-                end
-                if not resolvedSub then
-                    return false, "Malzeme eksik: " .. tostring(matcher)
-                end
+                local okSub, errSub = resolveMissingMatcher(matcher, rem, "Malzeme eksik: ")
+                if not okSub then return false, errSub end
             end
         end
 
@@ -981,15 +1065,28 @@ function KitchenCore:listMissingForRecipe(rec, pool, fallbackErr)
         local stNames = {
             cooking_pot   = "Cooking Pot",
             cutting_board = "Kesme Tahtasi",
-            smoking       = "Smoker"
+            smoking       = "Smoker",
+            craft_turtle  = "Crafty Turtle"
         }
         addMiss("Istasyon: " .. (stNames[rec.station] or tostring(rec.station)))
+    end
+
+    local function canCraftOrSub(matcher, remNeeded)
+        for _, sub in ipairs(self:findRecipesProducing(matcher)) do
+            if sub.key ~= rec.key and self:isStationReady(sub.station) and self:planCustomerRecipe(sub, remNeeded, deepCopy(pool or {}), {}, {}, 1, {}, { [rec.key] = true }) then
+                return true
+            end
+        end
+        if self.cfg.useMeAutocraft ~= false and self._planCraftable and self:findCraftableMatch(matcher, self._planCraftable) then
+            return true
+        end
+        return false
     end
 
     local sim = deepCopy(pool or {})
     if rec.container and rec.container ~= "" then
         local _, cRem = pickFromPool(self, sim, rec.container, 1)
-        if cRem > 0 then
+        if cRem > 0 and not canCraftOrSub(rec.container, cRem) then
             addMiss(shortItemName(rec.container))
         end
     end
@@ -1007,17 +1104,8 @@ function KitchenCore:listMissingForRecipe(rec, pool, fallbackErr)
     for _, matcher in ipairs(ingKeys) do
         local cnt = rec.ingredients[matcher]
         local _, rem = pickFromPool(self, sim, matcher, cnt)
-        if rem > 0 then
-            local resolvedSub = false
-            for _, sub in ipairs(self:findRecipesProducing(matcher)) do
-                if self:isStationReady(sub.station) and self:planCustomerRecipe(sub, rem, deepCopy(sim), {}, {}, 1) then
-                    resolvedSub = true
-                    break
-                end
-            end
-            if not resolvedSub then
-                addMiss((rem > 1 and (rem .. "x ") or "") .. shortItemName(matcher))
-            end
+        if rem > 0 and not canCraftOrSub(matcher, rem) then
+            addMiss((rem > 1 and (rem .. "x ") or "") .. shortItemName(matcher))
         end
     end
 
@@ -1040,7 +1128,7 @@ function KitchenCore:refreshAvailability(force)
         return readyCnt, missingCnt
     end
 
-    local stock, _, meOk = self:getMeStock()
+    local stock, craftable, meOk = self:getMeStock()
     local pool = deepCopy(stock)
     if not meOk then
         local inCounts, _, _, inOk = self:getInventoryCounts(self.cfg.inputName)
@@ -1079,6 +1167,7 @@ function KitchenCore:refreshAvailability(force)
     end
 
     self._availKnife = knifeFound
+    self._planCraftable = (meOk and self.cfg.useMeAutocraft ~= false) and craftable or nil
     local result = {}
     local readyCnt, missingCnt = 0, 0
     local okLoop, loopErr = pcall(function()
@@ -1087,9 +1176,17 @@ function KitchenCore:refreshAvailability(force)
                 result[key] = { ok = true, fromStock = true }
                 if rec.onMenu then readyCnt = readyCnt + 1 end
             else
-                local okPlan, errPlan = self:planCustomerRecipe(rec, 1, deepCopy(pool), {}, {}, 0)
+                local planTasks, planMeCrafts = {}, {}
+                local okPlan, errPlan = self:planCustomerRecipe(rec, 1, deepCopy(pool), {}, planTasks, 0, planMeCrafts, {})
                 if okPlan then
-                    result[key] = { ok = true }
+                    result[key] = {
+                        ok = true,
+                        viaCraft = (#planTasks > 1),
+                        viaMeCraft = (next(planMeCrafts) ~= nil)
+                    }
+                    if rec.onMenu then readyCnt = readyCnt + 1 end
+                elseif self.cfg.useMeAutocraft ~= false and meOk and craftable[rec.result] then
+                    result[key] = { ok = true, viaMeCraft = true }
                     if rec.onMenu then readyCnt = readyCnt + 1 end
                 else
                     result[key] = { ok = false, missing = self:listMissingForRecipe(rec, pool, errPlan) }
@@ -1099,6 +1196,7 @@ function KitchenCore:refreshAvailability(force)
         end
     end)
     self._availKnife = nil
+    self._planCraftable = nil
     if not okLoop then
         self.availabilityKnown = false
         self.availability = {}
@@ -1126,7 +1224,7 @@ function KitchenCore:enqueueCustomerOrder(orderSpec)
         return false, "Musteri Teslimat Barrel bagli degil!"
     end
 
-    local meStock, _, meOk = self:getMeStock()
+    local meStock, meCraftable, meOk = self:getMeStock()
     -- Also allow fallback to items already sitting unreserved in inputName if ME Bridge isn't used
     local inCounts, inSlots = self:getInventoryCounts(self.cfg.inputName)
     self:cacheInventoryTags(self.cfg.inputName, inSlots)
@@ -1140,11 +1238,15 @@ function KitchenCore:enqueueCustomerOrder(orderSpec)
 
     local orderId = tostring(orderSpec.id or ("ORD-" .. tostring(safeEpochUtc() % 100000)))
     local directStockExports = {}
+    local directDishCrafts = {}
+    local meCraftsNeeded = {}
     local neededExports = {}
     local plannedTasks = {}
     local expectedItems = {}
     local deliveredItems = {}
 
+    self._planCraftable = (meOk and self.cfg.useMeAutocraft ~= false) and meCraftable or nil
+    local planErrOut = nil
     for _, line in ipairs(orderSpec.items) do
         local rec = self.recipes[line.id]
         if not rec then
@@ -1153,7 +1255,8 @@ function KitchenCore:enqueueCustomerOrder(orderSpec)
             end
         end
         if not rec then
-            return false, "Bilinmeyen yemek: " .. tostring(line.id)
+            planErrOut = "Bilinmeyen yemek: " .. tostring(line.id)
+            break
         end
         local wantQty = math.max(1, math.floor(tonumber(line.qty) or 1))
         expectedItems[rec.result] = (expectedItems[rec.result] or 0) + wantQty
@@ -1168,15 +1271,23 @@ function KitchenCore:enqueueCustomerOrder(orderSpec)
 
         if remQty > 0 then
             local subTasks = {}
-            local okPlan, errPlan = self:planCustomerRecipe(rec, remQty, simMePool, neededExports, subTasks, 0)
-            if not okPlan then
-                return false, errPlan
-            end
-            for _, t in ipairs(subTasks) do
-                t.orderId = orderId
-                table.insert(plannedTasks, t)
+            local okPlan, errPlan = self:planCustomerRecipe(rec, remQty, simMePool, neededExports, subTasks, 0, meCraftsNeeded, {})
+            if okPlan then
+                for _, t in ipairs(subTasks) do
+                    t.orderId = orderId
+                    table.insert(plannedTasks, t)
+                end
+            elseif self.cfg.useMeAutocraft ~= false and meOk and meCraftable[rec.result] then
+                directDishCrafts[rec.result] = (directDishCrafts[rec.result] or 0) + remQty
+            else
+                planErrOut = errPlan
+                break
             end
         end
+    end
+    self._planCraftable = nil
+    if planErrOut then
+        return false, planErrOut
     end
 
     -- 1. Export any ready-made meals from ME -> inputName -> immediately push to customerBarrel!
@@ -1209,18 +1320,42 @@ function KitchenCore:enqueueCustomerOrder(orderSpec)
             end
             self.customerReserved[itemName] = (self.customerReserved[itemName] or 0) + exp
         end
+
+        -- 3. Trigger AE2 Autocraft for any craftable ingredients/containers or direct dishes!
+        local nowClk = safeClock()
+        for itemName, qty in pairs(meCraftsNeeded) do
+            self:requestMeCraft(itemName, qty)
+            table.insert(self.pendingMeExports, {
+                itemName  = itemName,
+                remaining = qty,
+                orderId   = orderId,
+                dest      = "INTERNAL",
+                startedAt = nowClk
+            })
+        end
+        for dishId, qty in pairs(directDishCrafts) do
+            self:requestMeCraft(dishId, qty)
+            table.insert(self.pendingMeExports, {
+                itemName  = dishId,
+                remaining = qty,
+                orderId   = orderId,
+                dest      = "CUSTOMER",
+                startedAt = nowClk
+            })
+        end
     else
         for itemName, qty in pairs(neededExports) do
             self.customerReserved[itemName] = (self.customerReserved[itemName] or 0) + qty
         end
     end
 
+    local hasPendingMe = (next(meCraftsNeeded) ~= nil or next(directDishCrafts) ~= nil)
     local orderObj = {
         id             = orderId,
         customer       = orderSpec.customer or "Misafir",
         expectedItems  = expectedItems,
         deliveredItems = deliveredItems,
-        state          = (#plannedTasks == 0) and "DELIVERED" or "COOKING",
+        state          = (#plannedTasks == 0 and not hasPendingMe) and "DELIVERED" or "COOKING",
         createdAt      = safeEpochUtc()
     }
     self.customerOrders[orderId] = orderObj
@@ -1368,8 +1503,106 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
         }
         self.lastAction = "Smoker: " .. rec.name
         return true
+
+    elseif rec.station == "craft_turtle" then
+        if not self:isStationReady("craft_turtle") then return false, "Crafty Turtle bagli degil" end
+        local tName = st.craftTurtle
+        -- Sweep any leftover items out of the turtle grid before loading a new pattern
+        local _, curTSlots = self:getInventoryCounts(tName)
+        for sNum, remInfo in pairs(curTSlots) do
+            if remInfo and remInfo.count > 0 then
+                pushStackFlexible(tName, inputName, sNum, remInfo.count)
+            end
+        end
+
+        if type(rec.grid) == "table" and next(rec.grid) ~= nil then
+            for _, targetSlot in ipairs(sortedNumericKeys(rec.grid)) do
+                local matcher = rec.grid[targetSlot]
+                local placed = false
+                for _, slot in ipairs(sortedNumericKeys(invSlots)) do
+                    local inf = invSlots[slot]
+                    if inf and inf.count > 0 and self:itemMatchesMatcher(inf.name, matcher) then
+                        local got = pushStackFlexible(inputName, tName, slot, 1, targetSlot)
+                        if got > 0 then
+                            inf.count = inf.count - got
+                            if inf.count <= 0 then invSlots[slot] = nil end
+                            if isCust and self.customerReserved[inf.name] then
+                                self.customerReserved[inf.name] = math.max(0, self.customerReserved[inf.name] - got)
+                                if self.customerReserved[inf.name] == 0 then self.customerReserved[inf.name] = nil end
+                            end
+                            placed = true
+                            break
+                        end
+                    end
+                end
+                if not placed then
+                    return false, "Turtle izgarasina itilemedi: " .. tostring(matcher)
+                end
+            end
+        else
+            local okT, errT = consumeIngredientsToTarget(self, invSlots, rec.ingredients, tName, 11, isCust)
+            if not okT then return false, "Turtle'a itilemedi: " .. tostring(errT) end
+        end
+
+        self._craftJobSeq = (self._craftJobSeq or 0) + 1
+        local jobId = "CRAFT-" .. tostring(self._craftJobSeq)
+        self.stationJobs.craft_turtle = {
+            recipe    = rec,
+            station   = "craft_turtle",
+            dest      = dest,
+            orderId   = orderId,
+            jobId     = jobId,
+            startedAt = safeClock(),
+            retried   = false,
+            craftAck  = false
+        }
+        if rednet and self.cfg.rednetEnabled ~= false then
+            local msg = {
+                type        = "craft_now",
+                job_id      = jobId,
+                turtle_name = tName,
+                output_slot = 4,
+                result      = rec.result
+            }
+            if type(self.cfg.chefTurtleId) == "number" and rednet.send then
+                pcall(rednet.send, self.cfg.chefTurtleId, msg, KitchenCore.CHEF_PROTOCOL)
+            elseif rednet.broadcast then
+                pcall(rednet.broadcast, msg, KitchenCore.CHEF_PROTOCOL)
+            end
+        end
+        self.lastAction = "Turtle Craft: " .. rec.name
+        return true
     end
     return false, "Bilinmeyen istasyon"
+end
+
+function KitchenCore:handleChefMessage(senderId, msg)
+    if type(msg) ~= "table" or type(msg.type) ~= "string" then return false end
+    if msg.type == "chef_hello" then
+        self.cfg.chefTurtleId = senderId
+        return true, "paired"
+    elseif msg.type == "craft_done" then
+        local tJob = self.stationJobs.craft_turtle
+        if tJob and (not msg.job_id or msg.job_id == tJob.jobId) then
+            if msg.ok then
+                tJob.craftAck = true
+            else
+                self.lastError = "Crafty Turtle basarisiz (" .. tostring(tJob.recipe.name) .. "): " .. tostring(msg.reason or "tarif hatasi")
+                local tName = self.cfg.stations and self.cfg.stations.craftTurtle
+                if tName and isPeriphPresent(tName) then
+                    local _, curTSlots = self:getInventoryCounts(tName)
+                    for sNum, remInfo in pairs(curTSlots) do
+                        if remInfo and remInfo.count > 0 then
+                            pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
+                        end
+                    end
+                end
+                self.stationJobs.craft_turtle = nil
+            end
+        end
+        return true, "craft_done"
+    end
+    return false
 end
 
 function KitchenCore:routeFinishedOutput(job, srcPeriph, srcSlot, itemName, count)
@@ -1549,6 +1782,63 @@ function KitchenCore:pollActiveStations()
         end
     end
 
+    -- 4. Crafty Turtle (rec.result appears in any turtle slot -> route output & sweep remainder items like empty buckets)
+    local tJob = self.stationJobs.craft_turtle
+    if tJob then
+        local tName = st.craftTurtle
+        local _, tSlots = self:getInventoryCounts(tName)
+        local foundSlot, foundInf = nil, nil
+        for _, s in ipairs(sortedNumericKeys(tSlots)) do
+            local inf = tSlots[s]
+            if inf and inf.count > 0 and self:itemMatchesMatcher(inf.name, tJob.recipe.result) then
+                foundSlot, foundInf = s, inf
+                break
+            end
+        end
+        if foundSlot and foundInf then
+            if self:routeFinishedOutput(tJob, tName, foundSlot, foundInf.name, foundInf.count) then
+                local _, remSlots = self:getInventoryCounts(tName)
+                for _, sNum in ipairs(sortedNumericKeys(remSlots)) do
+                    local remInfo = remSlots[sNum]
+                    if remInfo and remInfo.count > 0 then
+                        if self:getMeBridgeName() then
+                            local mv = pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
+                            if mv > 0 then
+                                self:importToMe(remInfo.name, mv, self.cfg.meExportTarget or self.cfg.inputName)
+                            end
+                        elseif isPeriphPresent(self.cfg.ae2Name) then
+                            pushStackFlexible(tName, self.cfg.ae2Name, sNum, remInfo.count)
+                        else
+                            pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
+                        end
+                    end
+                end
+                self.stationJobs.craft_turtle = nil
+                self.lastError = nil
+                table.insert(events, { station = "craft_turtle", action = "FINISHED", recipe = tJob.recipe.name, dest = tJob.dest })
+            end
+        else
+            local elapsed = now - tJob.startedAt
+            if not tJob.retried and elapsed > (timeout * 0.4) and rednet and self.cfg.rednetEnabled ~= false then
+                tJob.retried = true
+                local msg = {
+                    type        = "craft_now",
+                    job_id      = tJob.jobId,
+                    turtle_name = tName,
+                    output_slot = 4,
+                    result      = tJob.recipe.result
+                }
+                if type(self.cfg.chefTurtleId) == "number" and rednet.send then
+                    pcall(rednet.send, self.cfg.chefTurtleId, msg, KitchenCore.CHEF_PROTOCOL)
+                elseif rednet.broadcast then
+                    pcall(rednet.broadcast, msg, KitchenCore.CHEF_PROTOCOL)
+                end
+            elseif elapsed > timeout then
+                self.lastError = "Crafty Turtle yanit vermedi (Chef_Turtle calisiyor mu?)"
+            end
+        end
+    end
+
     return events
 end
 
@@ -1573,6 +1863,62 @@ function KitchenCore:step()
     end
 
     local finishedEvents = self:pollActiveStations()
+
+    -- 0. Non-blocking poll for any pending AE2 autocrafted items (every 1s)
+    local nowClk = safeClock()
+    if #self.pendingMeExports > 0 and (nowClk - (self.lastMeExportPoll or -999)) >= 1.0 then
+        self.lastMeExportPoll = nowClk
+        local meTimeout = tonumber(self.cfg.meCraftTimeout) or 45.0
+        local idx = 1
+        while idx <= #self.pendingMeExports do
+            local pe = self.pendingMeExports[idx]
+            local got = self:exportFromMe(pe.itemName, pe.remaining)
+            if got > 0 then
+                if pe.dest == "CUSTOMER" then
+                    local _, slotsNow = self:getInventoryCounts(self.cfg.inputName)
+                    local remMove = got
+                    for _, s in ipairs(sortedNumericKeys(slotsNow)) do
+                        local inf = slotsNow[s]
+                        if inf and inf.name == pe.itemName and remMove > 0 then
+                            local mv = pushStackFlexible(self.cfg.inputName, self.cfg.customerBarrel, s, math.min(inf.count, remMove))
+                            remMove = remMove - mv
+                        end
+                    end
+                    local actualDeliv = got - remMove
+                    if actualDeliv > 0 then
+                        self.totalCustomerDishes = self.totalCustomerDishes + actualDeliv
+                        self.lastDish = pe.itemName
+                        local ord = pe.orderId and self.customerOrders[pe.orderId]
+                        if ord then
+                            ord.deliveredItems[pe.itemName] = (ord.deliveredItems[pe.itemName] or 0) + actualDeliv
+                            local allDone = true
+                            for reqId, reqQty in pairs(ord.expectedItems) do
+                                if (ord.deliveredItems[reqId] or 0) < reqQty then allDone = false; break end
+                            end
+                            if allDone and ord.state ~= "DELIVERED" then
+                                ord.state = "DELIVERED"
+                                self.lastAction = "AE2 -> Siparis hazir: " .. tostring(ord.id)
+                                if type(self.onOrderDelivered) == "function" then pcall(self.onOrderDelivered, ord) end
+                            end
+                        end
+                    end
+                else
+                    self.customerReserved[pe.itemName] = (self.customerReserved[pe.itemName] or 0) + got
+                end
+                pe.remaining = pe.remaining - got
+                if pe.remaining <= 0 then
+                    table.remove(self.pendingMeExports, idx)
+                else
+                    idx = idx + 1
+                end
+            else
+                if (nowClk - (pe.startedAt or nowClk)) > meTimeout then
+                    self.lastError = "AE2 oto-craft zaman asimi: " .. shortItemName(pe.itemName)
+                end
+                idx = idx + 1
+            end
+        end
+    end
 
     local inCounts, inSlots, inTotal, inOk = self:getInventoryCounts(self.cfg.inputName)
     if inOk and inTotal > 0 then
@@ -1606,8 +1952,8 @@ function KitchenCore:step()
         end
     end
 
-    -- 1b. If all customer/internal tasks and jobs are done, return any surplus sub-recipe items to ME/AE2!
-    if #self.taskQueue == 0 and next(self.customerReserved) ~= nil then
+    -- 1b. If all customer/internal tasks, pending AE2 crafts, and jobs are done, return any surplus sub-recipe items to ME/AE2!
+    if #self.taskQueue == 0 and #self.pendingMeExports == 0 and next(self.customerReserved) ~= nil then
         local anyCustJob = false
         for _, jb in pairs(self.stationJobs) do
             if jb.dest == "CUSTOMER" or jb.dest == "INTERNAL" then anyCustJob = true; break end
@@ -1666,7 +2012,7 @@ function KitchenCore:step()
 
         for _, rec in ipairs(self:getSortedRecipes()) do
             local stType = rec.station
-            if self:isStationReady(stType) then
+            if stType ~= "craft_turtle" and self:isStationReady(stType) then
                 if self.stationJobs[stType] == nil then
                     local afterSim = canMatchFromPool(self, rec, ae2Pool)
                     if afterSim then
@@ -1689,7 +2035,7 @@ function KitchenCore:step()
 
     local activeCnt = 0
     for _ in pairs(self.stationJobs) do activeCnt = activeCnt + 1 end
-    self.status = (activeCnt > 0 or #self.taskQueue > 0) and "COOKING" or "IDLE"
+    self.status = (activeCnt > 0 or #self.taskQueue > 0 or #self.pendingMeExports > 0) and "COOKING" or "IDLE"
 
     return {
         action   = (#finishedEvents > 0) and "FINISHED" or self.status,

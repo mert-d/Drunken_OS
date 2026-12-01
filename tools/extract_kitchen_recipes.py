@@ -28,6 +28,21 @@ FD_NO_CONTAINER_ITEMS = {
     "farmersdelight:dumplings",
 }
 
+TURTLE_SLOT_MAP = (
+    (1, 2, 3),
+    (5, 6, 7),
+    (9, 10, 11),
+)
+
+MA_CULINARY_RESULTS = {
+    "minecraft:apple", "minecraft:beef", "minecraft:beetroot", "minecraft:brown_mushroom",
+    "minecraft:carrot", "minecraft:chicken", "minecraft:cocoa_beans", "minecraft:cod",
+    "minecraft:egg", "minecraft:honey_bottle", "minecraft:ink_sac", "minecraft:kelp",
+    "minecraft:melon", "minecraft:milk_bucket", "minecraft:mutton", "minecraft:porkchop",
+    "minecraft:potato", "minecraft:pumpkin", "minecraft:rabbit", "minecraft:red_mushroom",
+    "minecraft:salmon", "minecraft:sugar_cane", "minecraft:wheat",
+}
+
 NON_CULINARY_CUTTING_KEYWORDS = (
     "_bark", "tree_bark", "planks", "_log", "_wood", "_stem", "_hyphae", "brick", "clay_ball",
     "leather", "boots", "helmet", "chestplate", "leggings", "saddle",
@@ -325,6 +340,68 @@ def parse_smoking_recipe(data, installed_mods=None):
     }
 
 
+def parse_craft_turtle_essence(recipe_id, data, installed_mods=None):
+    if not recipe_id.startswith("mysticalagriculture:"):
+        return None
+    if not check_mod_conditions(data.get("neoforge:conditions") or data.get("conditions"), installed_mods):
+        return None
+    res_id, res_cnt = extract_result(data.get("result"))
+    if res_id not in MA_CULINARY_RESULTS:
+        return None
+
+    grid = {}
+    ingredients = {}
+    total_count = 0
+    rtype = str(data.get("type") or "")
+    if "crafting_shaped" in rtype or isinstance(data.get("pattern"), list):
+        pattern = data.get("pattern")
+        key_map = data.get("key")
+        if not isinstance(pattern, list) or not isinstance(key_map, dict):
+            return None
+        for r_idx, row in enumerate(pattern[:3]):
+            for c_idx, ch in enumerate(str(row)[:3]):
+                if ch != " " and ch in key_map:
+                    m = normalize_ingredient(key_map[ch])
+                    if not m:
+                        return None
+                    slot = TURTLE_SLOT_MAP[r_idx][c_idx]
+                    grid[slot] = m
+                    ingredients[m] = ingredients.get(m, 0) + 1
+                    total_count += 1
+    elif "crafting_shapeless" in rtype or isinstance(data.get("ingredients"), list):
+        raw_ings = data.get("ingredients")
+        flat_slots = [1, 2, 3, 5, 6, 7, 9, 10, 11]
+        if not isinstance(raw_ings, list) or len(raw_ings) > 9:
+            return None
+        for idx, entry in enumerate(raw_ings):
+            m = normalize_ingredient(entry)
+            if not m:
+                return None
+            slot = flat_slots[idx]
+            grid[slot] = m
+            ingredients[m] = ingredients.get(m, 0) + 1
+            total_count += 1
+    else:
+        return None
+
+    if total_count == 0 or not any("essence" in k for k in ingredients):
+        return None
+
+    return {
+        "name": humanize_item_id(res_id),
+        "result": res_id,
+        "resultCount": res_cnt,
+        "station": "craft_turtle",
+        "category": "Essence & Hazirlik",
+        "price": 5,
+        "onMenu": False,
+        "container": "",
+        "totalCount": total_count,
+        "ingredients": ingredients,
+        "grid": grid,
+    }
+
+
 def process_json(recipe_id, raw_bytes, raw_map, installed_mods):
     data = json.loads(raw_bytes.decode("utf-8-sig", errors="ignore"))
     if not isinstance(data, dict):
@@ -337,6 +414,8 @@ def process_json(recipe_id, raw_bytes, raw_map, installed_mods):
         parsed = parse_cutting_board_recipe(data, installed_mods)
     elif rtype == "minecraft:smoking":
         parsed = parse_smoking_recipe(data, installed_mods)
+    else:
+        parsed = parse_craft_turtle_essence(recipe_id, data, installed_mods)
     if parsed:
         raw_map[f"{parsed['station']}::{recipe_id}"] = parsed
 
@@ -347,8 +426,10 @@ def dedupe_and_build_db(raw_map):
     for rid, rec in raw_map.items():
         sig = (
             rec["station"],
+            rec["result"] if rec["station"] == "craft_turtle" else "",
             rec.get("container", ""),
             tuple(sorted(rec["ingredients"].items())),
+            tuple(sorted((rec.get("grid") or {}).items())),
         )
         if sig in sig_to_rid:
             del by_sig[sig_to_rid[sig]]
@@ -359,11 +440,11 @@ def dedupe_and_build_db(raw_map):
     used = {}
     for rid in sorted(by_sig.keys()):
         rec = dict(by_sig[rid])
-        base_key = rec["result"]
+        base_key = f"craft:{rec['result']}" if rec["station"] == "craft_turtle" else rec["result"]
         n = used.get(base_key, 0) + 1
         used[base_key] = n
         final_key = base_key if n == 1 else f"{base_key}_{n}"
-        if n > 1:
+        if n > 1 and rec["station"] != "craft_turtle":
             rec["name"] = f"{rec['name']} #{n}"
         db[final_key] = rec
     return db
@@ -392,16 +473,60 @@ def format_lua_kitchen_db(db):
             for k, v in sorted(rec["ingredients"].items())
         ]
         parts.append("ingredients={" + ",".join(ing_parts) + "}")
+        if rec.get("grid"):
+            grid_parts = [
+                f"[{int(s)}]={lua_quote(item)}"
+                for s, item in sorted(rec["grid"].items())
+            ]
+            parts.append("grid={" + ",".join(grid_parts) + "}")
         comma = "," if idx < len(keys) - 1 else ""
         lines.append(f"  [{lua_quote(key)}]={{ " + ", ".join(parts) + f" }}{comma}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
+BUILTIN_KITCHEN_PREP_CRAFT = [
+    ("craft::minecraft:sugar", {
+        "name": "Sugar", "result": "minecraft:sugar", "resultCount": 1,
+        "station": "craft_turtle", "category": "Essence & Hazirlik", "price": 5, "onMenu": False,
+        "container": "", "totalCount": 1,
+        "ingredients": {"minecraft:sugar_cane": 1},
+        "grid": {1: "minecraft:sugar_cane"},
+    }),
+    ("craft::minecraft:bread", {
+        "name": "Bread", "result": "minecraft:bread", "resultCount": 1,
+        "station": "craft_turtle", "category": "Essence & Hazirlik", "price": 5, "onMenu": False,
+        "container": "", "totalCount": 3,
+        "ingredients": {"minecraft:wheat": 3},
+        "grid": {1: "minecraft:wheat", 2: "minecraft:wheat", 3: "minecraft:wheat"},
+    }),
+    ("craft::farmersdelight:wheat_dough", {
+        "name": "Wheat Dough", "result": "farmersdelight:wheat_dough", "resultCount": 3,
+        "station": "craft_turtle", "category": "Essence & Hazirlik", "price": 5, "onMenu": False,
+        "container": "", "totalCount": 4,
+        "ingredients": {"#c:crops/wheat": 3, "#c:eggs": 1},
+        "grid": {1: "#c:crops/wheat", 2: "#c:crops/wheat", 3: "#c:crops/wheat", 5: "#c:eggs"},
+    }),
+    ("craft::farmersdelight:milk_bottle", {
+        "name": "Milk Bottle", "result": "farmersdelight:milk_bottle", "resultCount": 4,
+        "station": "craft_turtle", "category": "Essence & Hazirlik", "price": 5, "onMenu": False,
+        "container": "", "totalCount": 5,
+        "ingredients": {"minecraft:milk_bucket": 1, "minecraft:glass_bottle": 4},
+        "grid": {
+            1: "minecraft:milk_bucket", 2: "minecraft:glass_bottle",
+            3: "minecraft:glass_bottle", 5: "minecraft:glass_bottle", 6: "minecraft:glass_bottle"
+        },
+    }),
+]
+
+
 def extract_kitchen_recipes(modpack_dir: Path):
     mods_dir = modpack_dir / "mods"
     installed_mods = discover_installed_mod_ids(mods_dir)
     raw_map = {}
+
+    for rk, rec in BUILTIN_KITCHEN_PREP_CRAFT:
+        raw_map[rk] = dict(rec)
 
     for res_id, ing_id in VANILLA_SMOKING_RECIPES:
         raw_map[f"smoking::minecraft:{res_id.split(':')[1]}"] = {

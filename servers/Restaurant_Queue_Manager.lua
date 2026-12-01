@@ -123,26 +123,31 @@ local function logActivity(msg, isErr)
 end
 
 local function openBestModem()
-    if not (peripheral and rednet) then return false end
-    local chosen = nil
+    if not (peripheral and rednet) then return false, nil end
+    local opened = {}
+    local primary = nil
     if peripheral.getNames then
         for _, name in ipairs(peripheral.getNames()) do
             if peripheral.hasType and peripheral.hasType(name, "modem") then
+                pcall(rednet.open, name)
+                table.insert(opened, name)
                 local okW, isW = pcall(peripheral.call, name, "isWireless")
-                if okW and isW then chosen = name; break end
-                if not chosen then chosen = name end
+                if okW and isW then primary = name end
             end
         end
     end
-    if not chosen and peripheral.find then
+    if #opened == 0 and peripheral.find then
         local m = peripheral.find("modem")
-        if m and peripheral.getName then chosen = peripheral.getName(m) end
+        if m and peripheral.getName then
+            local mName = peripheral.getName(m)
+            pcall(rednet.open, mName)
+            table.insert(opened, mName)
+        end
     end
-    if chosen then
-        pcall(rednet.open, chosen)
+    if #opened > 0 then
         pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
         rednetOpen = true
-        return true, chosen
+        return true, primary or table.concat(opened, ",")
     end
     return false, nil
 end
@@ -665,12 +670,13 @@ local function drawKitchenMonitor(force, st)
         monName, tostring(mw), tostring(mh),
         tostring(kitchen.paused), tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
         tostring(kitchen.cfg.kitchenMonScale or 1.0),
-        tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk),
+        tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk), tostring(st.turtleOk),
         stJobStr(kitchen.stationJobs.cooking_pot),
         stJobStr(kitchen.stationJobs.cutting_board),
         stJobStr(kitchen.stationJobs.smoking),
+        stJobStr(kitchen.stationJobs.craft_turtle),
         tostring(st.meBridgeOk), tostring(st.ae2Ok),
-        tostring(st.inputCount), tostring(st.customerCount), tostring(st.queuedTasks),
+        tostring(st.inputCount), tostring(st.customerCount), tostring(st.queuedTasks), tostring(st.pendingMeCount or 0),
         tostring(kitchen.totalCustomerDishes), tostring(kitchen.totalAutocraftDishes),
         tostring(kitchen.lastAction), tostring(kitchen.lastError),
         tostring(kitchen.availabilityAt or 0),
@@ -707,7 +713,7 @@ local function drawKitchenMonitor(force, st)
     target.setTextColor(colors.white)
     target.setCursorPos(1, 2)
     local statLine = string.format(" Sip:%d | AE2:%d | Kyr:%d | ME:%s | AE2P:%s",
-        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks,
+        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks + (st.pendingMeCount or 0),
         st.meBridgeOk and "OK" or "YOK", st.ae2Ok and "OK" or "YOK")
     target.write(padRight(statLine, mw))
 
@@ -745,6 +751,7 @@ local function drawKitchenMonitor(force, st)
         writeKdsStation(2, leftW, 4, "Pot",    st.potOk,    kitchen.stationJobs.cooking_pot)
         writeKdsStation(2, leftW, 5, "Board",  st.boardOk,  kitchen.stationJobs.cutting_board)
         writeKdsStation(2, leftW, 6, "Smoker", st.smokerOk, kitchen.stationJobs.smoking)
+        writeKdsStation(2, leftW, 7, "Turtle", st.turtleOk, kitchen.stationJobs.craft_turtle)
 
         target.setCursorPos(2, 8); target.setTextColor(colors.yellow); target.write(padRight("DEPOLAR", leftW))
         target.setCursorPos(2, 9); target.setTextColor(colors.white); target.write("Input  : ")
@@ -1028,6 +1035,14 @@ local function buildSettingsRows()
               local v = cycleOption(st.smokerBottom, d.smokers, dir)
               st.smokerBottom = (v ~= "") and v or nil
           end },
+        { label = "Crafty Turtle",        val = shortPeriph(st.craftTurtle),
+          cycle = function(dir)
+              local opts = {}
+              for _, x in ipairs(d.turtles or {}) do table.insert(opts, x) end
+              for _, x in ipairs(d.inventories or {}) do table.insert(opts, x) end
+              local v = cycleOption(st.craftTurtle, opts, dir)
+              st.craftTurtle = (v ~= "") and v or nil
+          end },
         { label = "Mutfak Monitoru",      val = shortPeriph(kitchen.cfg.kitchenMonitor),
           cycle = function(dir)
               local v = cycleOption(kitchen.cfg.kitchenMonitor, d.monitors, dir)
@@ -1066,6 +1081,8 @@ local function buildSettingsRows()
           cycle = function() kitchen.cfg.useMeStockFirst = not kitchen.cfg.useMeStockFirst end },
         { label = "Eksik Yemekleri Gizle", val = (kitchen.cfg.hideUnavailable ~= false) and "EVET" or "HAYIR",
           cycle = function() kitchen.cfg.hideUnavailable = (kitchen.cfg.hideUnavailable == false); lastKioskSig = nil end },
+        { label = "AE2 Oto-Craft",        val = (kitchen.cfg.useMeAutocraft ~= false) and "EVET" or "HAYIR",
+          cycle = function() kitchen.cfg.useMeAutocraft = (kitchen.cfg.useMeAutocraft == false) end },
         { label = "Restoran Adi",         val = tostring(kitchen.cfg.restaurantName or ""), editField = "restaurantName" },
         { label = "Banka Sahibi (Owner)", val = tostring(kitchen.cfg.ownerUsername or ""),  editField = "ownerUsername" },
     }
@@ -1141,6 +1158,7 @@ local function drawMainView(w, h, st)
     writeStationLine(3, "Pot",    st.potOk,    kitchen.stationJobs.cooking_pot)
     writeStationLine(4, "Board",  st.boardOk,  kitchen.stationJobs.cutting_board)
     writeStationLine(5, "Smoker", st.smokerOk, kitchen.stationJobs.smoking)
+    writeStationLine(6, "Turtle", st.turtleOk, kitchen.stationJobs.craft_turtle)
 
     term.setCursorPos(2, 7)
     term.setTextColor(theme.accent)
@@ -1169,7 +1187,7 @@ local function drawMainView(w, h, st)
     term.setCursorPos(2, 13)
     term.setTextColor(theme.muted)
     term.write(padRight(string.format("Sip:%d | AE2:%d | Kyr:%d",
-        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks), leftW))
+        kitchen.totalCustomerDishes, kitchen.totalAutocraftDishes, st.queuedTasks + (st.pendingMeCount or 0)), leftW))
 
     term.setCursorPos(2, 14)
     term.setTextColor(colors.cyan)
@@ -1276,7 +1294,7 @@ local function drawMenuEditor(w, h)
         if menuSel - menuScroll < 1 then menuScroll = menuSel - 1 end
     end
 
-    local stShort = { cooking_pot = "POT", cutting_board = "CUT", smoking = "SMK" }
+    local stShort = { cooking_pot = "POT", cutting_board = "CUT", smoking = "SMK", craft_turtle = "CRT" }
     for i = 1, vis do
         local idx = menuScroll + i
         local y = 2 + i
@@ -1335,6 +1353,12 @@ local function drawMenuEditor(w, h)
         elseif av and av.fromStock then
             term.setTextColor(colors.lime)
             term.write(padRight(" Hazir (ME'de hazir stok)", w))
+        elseif av and av.viaMeCraft then
+            term.setTextColor(colors.lime)
+            term.write(padRight(" Hazir (AE2 Oto-Craft)", w))
+        elseif av and av.viaCraft then
+            term.setTextColor(colors.lime)
+            term.write(padRight(" Hazir (Essence/Alt Tarif)", w))
         else
             term.setTextColor(colors.lime)
             term.write(padRight(" Hazir (ME stok yeterli)", w))
@@ -1405,14 +1429,15 @@ local function buildRenderSignature(st, w, h)
     local base = {
         w, h, viewMode,
         tostring(kitchen.paused), tostring(kitchen.cfg.freeMode), tostring(kitchen.cfg.restaurantName),
-        tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk),
+        tostring(st.potOk), tostring(st.boardOk), tostring(st.smokerOk), tostring(st.turtleOk),
         tostring(st.meBridgeOk), tostring(st.ae2Ok),
         tostring(st.inputOk), tostring(st.inputCount),
         tostring(st.customerOk), tostring(st.customerCount),
-        tostring(st.queuedTasks),
+        tostring(st.queuedTasks), tostring(st.pendingMeCount or 0),
         jobSig(kitchen.stationJobs.cooking_pot),
         jobSig(kitchen.stationJobs.cutting_board),
         jobSig(kitchen.stationJobs.smoking),
+        jobSig(kitchen.stationJobs.craft_turtle),
         tostring(kitchen.totalCustomerDishes), tostring(kitchen.totalAutocraftDishes),
         tostring(kitchen.lastAction), tostring(kitchen.lastError),
         tostring(kitchen.availabilityAt or 0),
@@ -1586,6 +1611,11 @@ local function main()
         logActivity("Modem yok: Sadece AE2 Autocraft / Yerel Kiosk modu.", true)
     end
 
+    local newImp = kitchen:importDefaultRecipes({ overwrite = false })
+    if newImp and newImp > 0 then
+        logActivity(string.format("%d yeni varsayilan tarif eklendi.", newImp))
+    end
+
     local recipeCnt = #kitchen:getSortedRecipes()
     logActivity(string.format("Mutfak hazir (%d tarif yuklu).", recipeCnt))
 
@@ -1657,6 +1687,19 @@ local function main()
                         logActivity("Istek hatasi (" .. tostring(message.type) .. "): " .. tostring(errH), true)
                     end
                     -- Yielding ME Bridge calls inside handlers can consume the pending pollTimer: dispatch immediately & re-arm!
+                    runKitchenStep()
+                    flushLogs()
+                    renderAll(true)
+                    rearmPollTimer(pollInterval)
+                end
+            elseif proto == KitchenCore.CHEF_PROTOCOL and type(message) == "table" then
+                local prevId = kitchen.cfg.chefTurtleId
+                local okChef, evChef = kitchen:handleChefMessage(senderId, message)
+                if okChef then
+                    if evChef == "paired" and kitchen.cfg.chefTurtleId ~= prevId then
+                        kitchen:saveConfig()
+                        logActivity("Crafty Turtle eslesti (#" .. tostring(senderId) .. ")")
+                    end
                     runKitchenStep()
                     flushLogs()
                     renderAll(true)
