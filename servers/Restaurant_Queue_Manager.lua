@@ -279,7 +279,9 @@ end
 
 function handlers.place_order(senderId, message)
     if type(message.items) ~= "table" or #message.items == 0 then
-        rednet.send(senderId, { type = "order_rejected", reason = "Sepet bos." }, RESTAURANT_PROTOCOL)
+        local reason = "Sepet bos."
+        logActivity("Siparis red (#" .. tostring(senderId) .. "): " .. reason, true)
+        rednet.send(senderId, { type = "order_rejected", reason = reason }, RESTAURANT_PROTOCOL)
         return
     end
 
@@ -287,11 +289,15 @@ function handlers.place_order(senderId, message)
     for _, line in ipairs(message.items) do
         local rec = kitchen.recipes[line.id]
         if not rec or not rec.onMenu then
-            rednet.send(senderId, { type = "order_rejected", reason = "Menude yok: " .. tostring(line.id) }, RESTAURANT_PROTOCOL)
+            local reason = "Menude yok: " .. tostring(line.id)
+            logActivity("Siparis red (#" .. tostring(senderId) .. "): " .. reason, true)
+            rednet.send(senderId, { type = "order_rejected", reason = reason }, RESTAURANT_PROTOCOL)
             return
         end
         if kitchen.cfg.hideUnavailable ~= false and not kitchen:isRecipeAvailable(line.id) then
-            rednet.send(senderId, { type = "order_rejected", reason = "Su an hazirlanamiyor: " .. tostring(rec.name) }, RESTAURANT_PROTOCOL)
+            local reason = "Su an hazirlanamiyor: " .. tostring(rec.name)
+            logActivity("Siparis red (#" .. tostring(senderId) .. "): " .. reason, true)
+            rednet.send(senderId, { type = "order_rejected", reason = reason }, RESTAURANT_PROTOCOL)
             return
         end
         local qty = math.max(1, math.floor(tonumber(line.qty) or 1))
@@ -302,7 +308,9 @@ function handlers.place_order(senderId, message)
 
     local customer = tostring(message.user or "Misafir")
     if total > 0 and (not message.user or not message.session_token) then
-        rednet.send(senderId, { type = "order_rejected", reason = "Banka odemesi icin oturum gerekli." }, RESTAURANT_PROTOCOL)
+        local reason = "Banka odemesi icin oturum gerekli."
+        logActivity("Siparis red (#" .. tostring(senderId) .. "): " .. reason, true)
+        rednet.send(senderId, { type = "order_rejected", reason = reason }, RESTAURANT_PROTOCOL)
         return
     end
 
@@ -1649,35 +1657,19 @@ local function main()
         end
     end
 
-    while true do
-        local ev, p1, p2, p3 = os.pullEvent()
+    local inbox = {}
+    local wakeQueued = false
 
-        if ev == "timer" and p1 == pollTimer then
-            runKitchenStep()
+    local function enqueueInbox(ev, p1, p2, p3)
+        table.insert(inbox, { ev = ev, p1 = p1, p2 = p2, p3 = p3 })
+        if not wakeQueued and os and os.queueEvent then
+            wakeQueued = true
+            os.queueEvent("kitchen_inbox")
+        end
+    end
 
-            tickCounter = tickCounter + 1
-            if viewMode ~= "SETTINGS" and (tickCounter % 40 == 1) then
-                local okA, r, m = pcall(kitchen.refreshAvailability, kitchen, false)
-                if okA and kitchen.availabilityKnown and (r ~= lastReadyCnt or m ~= lastMissingCnt) then
-                    lastReadyCnt, lastMissingCnt = r, m
-                    logActivity(string.format("Menu stok: %d hazir / %d eksik", r or 0, m or 0))
-                end
-            end
-            if tickCounter % 20 == 0 then
-                flushLogs()
-                -- Clean up old delivered orders after 5 minutes
-                local now = os.epoch and os.epoch("utc") or 0
-                for oid, o in pairs(activeOrders) do
-                    if o.state == "DELIVERED" and (now - (o.createdAt or 0)) > 300000 then
-                        activeOrders[oid] = nil
-                    end
-                end
-            end
-
-            renderAll(false)
-            rearmPollTimer(pollInterval)
-
-        elseif ev == "rednet_message" then
+    local function handleQueuedEvent(ev, p1, p2, p3)
+        if ev == "rednet_message" then
             local senderId, message, proto = p1, p2, p3
             if proto == RESTAURANT_PROTOCOL and type(message) == "table" and type(message.type) == "string" then
                 local fn = handlers[message.type]
@@ -1717,7 +1709,7 @@ local function main()
                 term.clear()
                 term.setCursorPos(1, 1)
                 print("Drunken Bites Mutfak Sunucusu kapatildi.")
-                return
+                return "QUIT"
             end
             renderAll(true)
             rearmPollTimer(pollInterval)
@@ -1736,6 +1728,85 @@ local function main()
             if not rednetOpen then openBestModem() end
             renderAll(true)
             rearmPollTimer(pollInterval)
+        end
+        return nil
+    end
+
+    local function drainInbox()
+        wakeQueued = false
+        while #inbox > 0 do
+            local item = table.remove(inbox, 1)
+            if handleQueuedEvent(item.ev, item.p1, item.p2, item.p3) == "QUIT" then
+                return "QUIT"
+            end
+        end
+        return nil
+    end
+
+    local function inboxLoop()
+        while true do
+            local ev, p1, p2, p3 = os.pullEvent()
+            if ev == "rednet_message" then
+                if (p3 == RESTAURANT_PROTOCOL or p3 == KitchenCore.CHEF_PROTOCOL) and type(p2) == "table" then
+                    enqueueInbox(ev, p1, p2, p3)
+                end
+            elseif ev == "key" or ev == "monitor_touch" or ev == "peripheral" or ev == "peripheral_detach" then
+                enqueueInbox(ev, p1, p2, p3)
+            end
+        end
+    end
+
+    local function onPollTick()
+        runKitchenStep()
+        if drainInbox() == "QUIT" then return "QUIT" end
+
+        tickCounter = tickCounter + 1
+        if viewMode ~= "SETTINGS" and (tickCounter % 40 == 1) then
+            local okA, r, m = pcall(kitchen.refreshAvailability, kitchen, false)
+            if drainInbox() == "QUIT" then return "QUIT" end
+            if okA and kitchen.availabilityKnown and (r ~= lastReadyCnt or m ~= lastMissingCnt) then
+                lastReadyCnt, lastMissingCnt = r, m
+                logActivity(string.format("Menu stok: %d hazir / %d eksik", r or 0, m or 0))
+            end
+        end
+        if tickCounter % 20 == 0 then
+            flushLogs()
+            -- Clean up old delivered orders after 5 minutes
+            local now = os.epoch and os.epoch("utc") or 0
+            for oid, o in pairs(activeOrders) do
+                if o.state == "DELIVERED" and (now - (o.createdAt or 0)) > 300000 then
+                    activeOrders[oid] = nil
+                end
+            end
+        end
+
+        renderAll(false)
+        rearmPollTimer(pollInterval)
+        return nil
+    end
+
+    local function workerLoop()
+        while true do
+            if drainInbox() == "QUIT" then return end
+            local ev, p1 = os.pullEvent()
+            if ev == "kitchen_inbox" then
+                if drainInbox() == "QUIT" then return end
+            elseif ev == "timer" and p1 == pollTimer then
+                if onPollTick() == "QUIT" then return end
+            end
+        end
+    end
+
+    if parallel and parallel.waitForAny then
+        parallel.waitForAny(inboxLoop, workerLoop)
+    else
+        while true do
+            local ev, p1, p2, p3 = os.pullEvent()
+            if ev == "timer" and p1 == pollTimer then
+                if onPollTick() == "QUIT" then return end
+            else
+                if handleQueuedEvent(ev, p1, p2, p3) == "QUIT" then return end
+            end
         end
     end
 end
