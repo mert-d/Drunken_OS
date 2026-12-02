@@ -48,8 +48,11 @@ KitchenCore.DEFAULT_CONFIG = {
         smokeDepot    = nil, -- Wired Modem on Create Bulk Smoke Depot (Encased Fan + Campfire)
         smokerTop     = nil, -- Optional Vanilla/Fast Smoker TOP modem (slot 1 raw food)
         smokerBottom  = nil, -- Optional Vanilla/Fast Smoker BOTTOM modem (slot 3 cooked food)
-        craftTurtle   = nil  -- Crafty Turtle peripheral name on Wired Modem network
+        craftTurtle   = nil, -- Crafty Turtle peripheral name on Wired Modem network
+        cuttingRelay  = nil  -- Optional Redstone Relay or local side ("left"/"back"/...) to lock Knife Deployer
     },
+    cuttingRelaySide    = "all",
+    cuttingRelayInvert  = false,
     pollRate            = 0.25,
     stationTimeout      = 30.0,
     rednetEnabled       = true,
@@ -395,6 +398,8 @@ function KitchenCore.new(opts)
             end
         end
     end
+    self._lastCuttingRedstone = nil
+    self:setCuttingRedstone(true, true)
     self.cfg.stations = self.cfg.stations or deepCopy(KitchenCore.DEFAULT_CONFIG.stations)
     return self
 end
@@ -621,6 +626,7 @@ function KitchenCore:discoverPeripherals()
         meBridges = {},
         ae2Providers = {},
         turtles = {},
+        redstoneRelays = {},
         inventories = {},
         wirelessModems = {},
         monitors = {}
@@ -641,6 +647,7 @@ function KitchenCore:discoverPeripherals()
             local isProvider = nameOrTypeContains(name, "pattern_provider")
             local isMe = nameOrTypeContains(name, "mebridge") or hasPeriphType(name, "meBridge") or hasPeriphType(name, "me_bridge")
             local isTurtle = hasPeriphType(name, "turtle") or nameOrTypeContains(name, "turtle")
+            local isRelay = hasPeriphType(name, "redstone_relay") or nameOrTypeContains(name, "redstone_relay")
 
             if hasPeriphType(name, "monitor") then
                 table.insert(res.monitors, name)
@@ -651,6 +658,8 @@ function KitchenCore:discoverPeripherals()
                 table.insert(res.meBridges, name)
             elseif isTurtle then
                 table.insert(res.turtles, name)
+            elseif isRelay then
+                table.insert(res.redstoneRelays, name)
             elseif isPot then
                 table.insert(res.cookingPots, name)
             elseif isBoard then
@@ -850,6 +859,36 @@ local function pushStackFlexible(srcPeriph, dstPeriph, fromSlot, count, toSlot)
     if got > 0 then return got end
     local okPull, pl = callPeriph(dstPeriph, "pullItems", srcPeriph, fromSlot, count, toSlot)
     return (okPull and tonumber(pl)) or 0
+end
+
+function KitchenCore:setCuttingRedstone(lockStop, force)
+    local st = self.cfg and self.cfg.stations or {}
+    local relay = st.cuttingRelay
+    if type(relay) ~= "string" or relay == "" then return end
+    local isStop = (lockStop == true)
+    local outVal = isStop
+    if self.cfg.cuttingRelayInvert == true then
+        outVal = not isStop
+    end
+    if not force and self._lastCuttingRedstone == outVal then return end
+    self._lastCuttingRedstone = outVal
+
+    local localSides = { top = true, bottom = true, front = true, back = true, left = true, right = true }
+    if localSides[relay] then
+        if redstone and redstone.setOutput then
+            pcall(redstone.setOutput, relay, outVal)
+        end
+        return
+    end
+    if not isPeriphPresent(relay) then return end
+    local sideCfg = self.cfg.cuttingRelaySide or "all"
+    if sideCfg == "all" then
+        for _, s in ipairs({ "top", "bottom", "front", "back", "left", "right" }) do
+            callPeriph(relay, "setOutput", s, outVal)
+        end
+    else
+        callPeriph(relay, "setOutput", sideCfg, outVal)
+    end
 end
 
 function KitchenCore:isStationReady(stationType)
@@ -1544,6 +1583,7 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
 
     elseif rec.station == "cutting_board" then
         if not self:isStationReady("cutting_board") then return false, "Cutting Board bagli degil" end
+        self:setCuttingRedstone(true)
         -- Ensure Knife in knifeDeployer
         local _, depSlots = self:getInventoryCounts(st.knifeDeployer)
         if not (depSlots[1] and depSlots[1].count > 0) then
@@ -1571,6 +1611,7 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
             baselineCnt  = beforeResCnt,
             startedAt    = safeClock()
         }
+        self:setCuttingRedstone(false)
         self.lastAction = "Kesme: " .. rec.name
         return true
 
@@ -1813,6 +1854,7 @@ function KitchenCore:pollActiveStations()
         local _, cbSlots = self:getInventoryCounts(st.cuttingBoard)
         local boardEmpty = (cbSlots[1] == nil or cbSlots[1].count <= 0)
         if boardEmpty then
+            self:setCuttingRedstone(true)
             local coll = cutJob.collector or self.cfg.inputName
             local collCounts, collSlots = self:getInventoryCounts(coll)
             local curResCnt = collCounts[cutJob.recipe.result] or 0
@@ -1845,6 +1887,7 @@ function KitchenCore:pollActiveStations()
                 self.lastError = "Kesilen urun toplayici ficiya dusmedi (Magnet/Hopper kontrol edin)!"
             end
         elseif (now - cutJob.startedAt) > timeout then
+            self:setCuttingRedstone(true)
             self.lastError = "Cutting Board zaman asimi (Deployer donuyor mu?)"
         end
     end
@@ -1958,11 +2001,15 @@ end
 
 function KitchenCore:step()
     if self.paused then
+        self:setCuttingRedstone(true)
         self.status = "PAUSED"
         return { action = "PAUSED" }
     end
 
     local finishedEvents = self:pollActiveStations()
+    if self.stationJobs.cutting_board == nil then
+        self:setCuttingRedstone(true)
+    end
 
     -- 0. Non-blocking poll for any pending AE2 autocrafted items (every 1s)
     local nowClk = safeClock()

@@ -787,6 +787,81 @@ local okAll, errAll = pcall(function()
         })
         assert_eq(okBeet, false, "Order rejected for Hopper-incompatible Beetroot Soup: " .. tostring(errBeet))
     end
+
+    -- 11. Cutting Board Redstone Relay Lock / Unlock Lifecycle
+    do
+        local env, kitchen = createKitchenEnv()
+        local relayOutputs = {}
+        local origGetNames = _G.peripheral.getNames
+        local origIsPresent = _G.peripheral.isPresent
+        local origHasType = _G.peripheral.hasType
+        local origCall = _G.peripheral.call
+
+        _G.peripheral.getNames = function()
+            local list = origGetNames()
+            table.insert(list, "redstone_relay_0")
+            return list
+        end
+        _G.peripheral.isPresent = function(name)
+            return name == "redstone_relay_0" or origIsPresent(name)
+        end
+        _G.peripheral.hasType = function(name, t)
+            if name == "redstone_relay_0" then return t == "redstone_relay" end
+            return origHasType(name, t)
+        end
+        _G.peripheral.call = function(name, method, ...)
+            if name == "redstone_relay_0" and method == "setOutput" then
+                local side, val = ...
+                relayOutputs[side] = val
+                return true
+            end
+            return origCall(name, method, ...)
+        end
+
+        kitchen.cfg.stations.cuttingRelay = "redstone_relay_0"
+        kitchen:setCuttingRedstone(true, true)
+        assert_eq(relayOutputs.front, true, "Redstone Relay locked (ON=stop) at idle")
+
+        -- Discover peripherals sees redstone_relay_0
+        local disc = kitchen:discoverPeripherals()
+        assert_eq(disc.redstoneRelays[1], "redstone_relay_0", "discoverPeripherals detects redstone_relay_0")
+
+        -- Enqueue Minced Beef (cutting_board)
+        env.invs["create:deployer_knife"].slots[1] = { name = "farmersdelight:iron_knife", count = 1 }
+        env.meStock = { ["minecraft:beef"] = 1 }
+        local okCut = kitchen:enqueueCustomerOrder({
+            id       = "ORD-RELAY-1",
+            customer = "MuhendizBey",
+            items    = { { id = "farmersdelight:minced_beef", qty = 1 } }
+        })
+        assert_true(okCut, "Cutting order accepted with Redstone Relay")
+
+        -- Step 1: beef placed onto cutting_board_0 -> relay unlocks (false)
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cutting_board ~= nil, "Cutting Board job active")
+        assert_eq(relayOutputs.front, false, "Redstone Relay unlocked (OFF=run) while board has item")
+
+        -- Step 2: cutting_board_0 becomes empty BEFORE minced_beef lands in collector -> relay locks immediately!
+        env.invs["farmersdelight:cutting_board_0"].slots[1] = nil
+        kitchen:step()
+        assert_eq(relayOutputs.front, true, "Redstone Relay immediately re-locked (ON=stop) as soon as board empties")
+
+        -- Step 3: minced_beef arrives in collector -> finishes cleanly
+        env.invs["minecraft:barrel_input"].slots[10] = { name = "farmersdelight:minced_beef", count = 2 }
+        kitchen:step()
+        assert_true(kitchen.stationJobs.cutting_board == nil, "Cutting Board job finished cleanly")
+        assert_eq(env.countInInv("minecraft:barrel_customer", "farmersdelight:minced_beef"), 2, "Minced Beef delivered to Customer Barrel")
+
+        -- Inverted mode check
+        kitchen.cfg.cuttingRelayInvert = true
+        kitchen:setCuttingRedstone(true, true)
+        assert_eq(relayOutputs.front, false, "Inverted mode: lockStop=true sets Redstone OFF")
+
+        _G.peripheral.getNames = origGetNames
+        _G.peripheral.isPresent = origIsPresent
+        _G.peripheral.hasType = origHasType
+        _G.peripheral.call = origCall
+    end
 end)
 
 restoreGlobals()

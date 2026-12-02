@@ -1187,6 +1187,20 @@ local function buildSettingsRows()
               local v = cycleOption(st.knifeDeployer, d.deployers, dir)
               st.knifeDeployer = (v ~= "") and v or nil
           end },
+        { label = "Kesme Redstone Relay", val = shortPeriph(st.cuttingRelay),
+          cycle = function(dir)
+              local opts = {}
+              for _, x in ipairs(d.redstoneRelays or {}) do table.insert(opts, x) end
+              for _, s in ipairs({ "top", "bottom", "front", "back", "left", "right" }) do table.insert(opts, s) end
+              local v = cycleOption(st.cuttingRelay, opts, dir)
+              st.cuttingRelay = (v ~= "") and v or nil
+              kitchen:setCuttingRedstone(kitchen.stationJobs.cutting_board == nil, true)
+          end },
+        { label = "Kesme Redstone Yon",   val = (kitchen.cfg.cuttingRelayInvert == true) and "Ters (ON=Calis)" or "Normal (ON=Dur)",
+          cycle = function()
+              kitchen.cfg.cuttingRelayInvert = not (kitchen.cfg.cuttingRelayInvert == true)
+              kitchen:setCuttingRedstone(kitchen.stationJobs.cutting_board == nil, true)
+          end },
         { label = "Create Smoke Depot",   val = shortPeriph(st.smokeDepot),
           cycle = function(dir)
               local v = cycleOption(st.smokeDepot, d.depots, dir)
@@ -1711,6 +1725,7 @@ local function handleKey(key)
         elseif key == keys.x then
             kitchen.lastError = nil
             kitchen.stationJobs = {}
+            kitchen:setCuttingRedstone(true, true)
             logActivity("Aktif istasyon kilitleri sifirlandi.")
         elseif key == keys.q then
             return "QUIT"
@@ -1915,6 +1930,7 @@ local function main()
         elseif ev == "key" then
             local res = handleKey(p1)
             if res == "QUIT" then
+                kitchen:setCuttingRedstone(true, true)
                 flushLogs()
                 if rednetOpen then
                     pcall(rednet.unhost, RESTAURANT_PROTOCOL)
