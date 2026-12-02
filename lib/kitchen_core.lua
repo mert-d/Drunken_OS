@@ -54,7 +54,9 @@ KitchenCore.DEFAULT_CONFIG = {
     stationTimeout      = 30.0,
     rednetEnabled       = true,
     hideUnavailable     = true,
-    availabilityRefresh = 10
+    availabilityRefresh = 10,
+    operationMode       = "auto", -- "auto" | "kitchen_only" | "standalone"
+    managerId           = nil
 }
 
 local COMMON_FOOD_TAG_ALIASES = {

@@ -1,6 +1,6 @@
--- Drunken OS - Package Manifest (v1.5)
+-- Drunken OS - Package Manifest (v1.6)
 return {
-    version = 1.5,
+    version = 1.6,
 
     shared = {
         "lib/sha1_hmac.lua",
@@ -135,15 +135,9 @@ return {
             include_shared = true
         },
 
-        remote_switch = {
-            name = "Drunken Remote Switch Node",
-            type = "client",
-            main = "clients/remote_switch.lua",
-            files = {
-                "clients/remote_switch.lua"
-            },
-            include_shared = false
-        },
+        remote_switch = { name = "Drunken Remote Switch Node", type = "client", main = "clients/remote_switch.lua", files = { "clients/remote_switch.lua" }, include_shared = false },
+
+        master_installer = { name = "Drunken Master Installer", type = "client", main = "installer/Master_Installer.lua", files = { "installer/Master_Installer.lua", "installer/manifest.lua", "installer/install_template.lua", "installer/server_startup_template.lua" }, include_shared = false },
 
         avionics_fcs = {
             name = "Create Avionics FCS (Flight Control)",
@@ -247,15 +241,7 @@ return {
             include_shared = false
         },
 
-        bank_clerk_turtle = {
-            name = "Vault Clerk Turtle",
-            type = "turtle",
-            main = "turtles/DB_Bank_Clerk.lua",
-            files = {
-                "turtles/DB_Bank_Clerk.lua"
-            },
-            include_shared = false
-        },
+        bank_clerk_turtle = { name = "Vault Clerk Turtle", type = "turtle", main = "turtles/DB_Bank_Clerk.lua", files = { "turtles/DB_Bank_Clerk.lua" }, include_shared = false },
 
         auditor = {
             name = "Auditor Turtle",
@@ -315,50 +301,26 @@ return {
             name = "Restaurant Queue Manager",
             type = "server",
             main = "servers/Restaurant_Queue_Manager.lua",
-            files = { "servers/Restaurant_Queue_Manager.lua", "lib/db.lua", "lib/theme.lua", "lib/utils.lua" },
+            files = { "servers/Restaurant_Queue_Manager.lua", "lib/kitchen_ipc.lua", "lib/db.lua", "lib/theme.lua", "lib/utils.lua" },
             remote_files = { "lib/kitchen_core.lua", "data/kitchen_recipes_default.db" },
             include_shared = false
         },
 
-        chef_turtle = {
-            name = "Drunken Bites Chef Turtle",
-            type = "turtle",
-            main = "turtles/Chef_Turtle.lua",
-            files = {
-                "turtles/Chef_Turtle.lua"
-            },
+        restaurant_manager = {
+            name = "Drunken Bites Restaurant Manager (Front-of-House)",
+            type = "server",
+            main = "servers/Restaurant_Manager.lua",
+            files = { "servers/Restaurant_Manager.lua", "lib/kitchen_ipc.lua", "lib/theme.lua" },
             include_shared = false
         },
 
-        waiter_turtle = {
-            name = "Drunken Bites Waiter Turtle",
-            type = "turtle",
-            main = "turtles/Waiter_Turtle.lua",
-            files = {
-                "turtles/Waiter_Turtle.lua"
-            },
-            include_shared = false
-        },
+        chef_turtle = { name = "Drunken Bites Chef Turtle", type = "turtle", main = "turtles/Chef_Turtle.lua", files = { "turtles/Chef_Turtle.lua" }, include_shared = false },
 
-        vending_turtle = {
-            name = "Vending Turtle",
-            type = "turtle",
-            main = "turtles/vending_turtle.lua",
-            files = {
-                "turtles/vending_turtle.lua"
-            },
-            include_shared = false
-        },
+        waiter_turtle = { name = "Drunken Bites Waiter Turtle", type = "turtle", main = "turtles/Waiter_Turtle.lua", files = { "turtles/Waiter_Turtle.lua" }, include_shared = false },
 
-        turtle_auth_terminal = {
-            name = "Turtle Auth Terminal",
-            type = "turtle",
-            main = "turtles/Turtle_Auth_Terminal.lua",
-            files = {
-                "turtles/Turtle_Auth_Terminal.lua"
-            },
-            include_shared = false
-        },
+        vending_turtle = { name = "Vending Turtle", type = "turtle", main = "turtles/vending_turtle.lua", files = { "turtles/vending_turtle.lua" }, include_shared = false },
+
+        turtle_auth_terminal = { name = "Turtle Auth Terminal", type = "turtle", main = "turtles/Turtle_Auth_Terminal.lua", files = { "turtles/Turtle_Auth_Terminal.lua" }, include_shared = false },
         
         proxy_mainframe = {
             name = "Mainframe Proxy",

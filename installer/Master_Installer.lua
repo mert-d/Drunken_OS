@@ -1,17 +1,27 @@
 --[[
-    Drunken OS - Master Installer (v1.6 - UI Overhaul)
+    Drunken OS - Master Installer (v2.0 - Self-Updating Workstation)
     by MuhendizBey
 
     Purpose:
     This program provides a user-friendly interface to create installation
-    disks for all components of the Drunken OS system. It downloads the
-    latest versions of the programs from GitHub and bundles them with an
-    installation script onto a floppy disk.
+    disks for all components of the Drunken OS system, or install itself as
+    a permanent, auto-updating Master Installer workstation.
 ]]
 
 --==============================================================================
 -- Configuration
 --==============================================================================
+
+local INSTALLER_VERSION = 2.0
+local INSTALL_DIR = "/installer"
+local INSTALL_MAIN = "/installer/Master_Installer.lua"
+local SELF_FILES = {
+    "installer/Master_Installer.lua",
+    "installer/manifest.lua",
+    "installer/install_template.lua",
+    "installer/server_startup_template.lua"
+}
+local CLI_ARGS = { ... }
 
 local GITHUB_REPO_URL = "https://raw.githubusercontent.com/mert-d/Drunken_OS/main/"
 
@@ -22,6 +32,13 @@ local CATEGORY_PACKAGES = {}
 
 -- Human-readable metadata and hardware descriptions for each package
 local PACKAGE_METADATA = {
+    master_installer = {
+        category = "clients",
+        badge = "[INSTALLER]",
+        hardware = "Advanced Computer + Disk Drive (+ HTTP)",
+        desc = "Dedicated auto-updating Master Installer workstation",
+        prompt = "DISK: Insert blank floppy disk and press ENTER."
+    },
     client = {
         category = "clients",
         badge = "[CLIENT]",
@@ -190,6 +207,13 @@ local PACKAGE_METADATA = {
         desc = "Drunken Bites kitchen queue manager coordinating food orders",
         prompt = "DISK: Insert blank floppy disk and press ENTER."
     },
+    restaurant_manager = {
+        category = "restaurant",
+        badge = "[POS]",
+        hardware = "Advanced PC (Front Desk)",
+        desc = "Drunken Bites Front-of-House POS, Rednet gateway & Kiosk monitor",
+        prompt = "DISK: Insert blank floppy disk and press ENTER."
+    },
     chef_turtle = {
         category = "restaurant",
         badge = "[CHEF]",
@@ -239,44 +263,138 @@ local CATEGORY_DEFS = {
     }
 }
 
+local function normalizeEol(s)
+    return (s or ""):gsub("\r\n", "\n")
+end
+
+local function parseInstallerVersion(code)
+    if type(code) ~= "string" then return nil end
+    return tonumber(code:match("local%s+INSTALLER_VERSION%s*=%s*([%d%.]+)"))
+end
+
+local function parseManifestTable(code)
+    if type(code) ~= "string" or #code == 0 then return nil end
+    local func = load(code, "manifest", "t", {})
+    if not func then return nil end
+    local ok, tbl = pcall(func)
+    if ok and type(tbl) == "table" then return tbl end
+    return nil
+end
+
+local function readLocalFile(path)
+    if not (fs and fs.exists and fs.exists(path)) then return nil end
+    local f = fs.open(path, "r")
+    if not f then return nil end
+    local content = f.readAll()
+    f.close()
+    return content
+end
+
+local function writeAtomic(destPath, content)
+    local parentDir = fs.getDir(destPath)
+    if parentDir and parentDir ~= "" and not fs.exists(parentDir) then
+        fs.makeDir(parentDir)
+    end
+    local tmpPath = destPath .. ".tmp"
+    if fs.exists(tmpPath) then fs.delete(tmpPath) end
+    local f, err = fs.open(tmpPath, "w")
+    if not f then
+        return false, "Cannot write " .. destPath .. ": " .. tostring(err or "disk error")
+    end
+    f.write(content)
+    f.close()
+    if fs.getSize and fs.getSize(tmpPath) < #content then
+        fs.delete(tmpPath)
+        return false, "Write truncated on " .. destPath
+    end
+    if fs.exists(destPath) then fs.delete(destPath) end
+    fs.move(tmpPath, destPath)
+    return true
+end
+
+local function isInstalledLocally()
+    if not (fs and fs.exists) then return false end
+    if not fs.exists(INSTALL_MAIN) then return false end
+    local startupCode = readLocalFile("/startup.lua")
+    if type(startupCode) ~= "string" then return false end
+    return startupCode:find("Master_Installer", 1, true) ~= nil
+end
+
+local function hasArg(flag)
+    for _, a in ipairs(CLI_ARGS) do
+        if a == flag then return true end
+    end
+    return false
+end
+
+local function downloadRaw(relPath)
+    if not (http and http.get) then
+        return nil, "HTTP API unavailable"
+    end
+    local cacheBuster = (os.epoch and os.epoch("utc")) or os.time()
+    local url = GITHUB_REPO_URL .. relPath .. "?v=" .. tostring(cacheBuster)
+    local ok, response = pcall(http.get, url)
+    if not ok or not response then
+        return nil, "HTTP request failed"
+    end
+    local code = response.getResponseCode and response.getResponseCode() or 200
+    local content = response.readAll()
+    if response.close then pcall(response.close) end
+    if code ~= 200 or not content or #content == 0 then
+        return nil, "HTTP " .. tostring(code)
+    end
+    return content
+end
+
 local function fetchManifest()
-    local localPaths = { "installer/manifest.lua", "manifest.lua", "/disk/installer/manifest.lua", "/disk/manifest.lua" }
+    local localPaths = {
+        "/installer/manifest.lua",
+        "installer/manifest.lua",
+        "manifest.lua",
+        "/disk/installer/manifest.lua",
+        "/disk/manifest.lua"
+    }
+
+    local localManifest, localVer = nil, 0
+    for _, path in ipairs(localPaths) do
+        local content = readLocalFile(path)
+        local parsed = parseManifestTable(content)
+        if parsed then
+            local v = tonumber(parsed.version) or 0
+            if not localManifest or v > localVer then
+                localManifest = parsed
+                localVer = v
+            end
+        end
+    end
 
     if http and http.get then
         print("Fetching manifest from GitHub...")
-        local url = GITHUB_REPO_URL .. MANIFEST_FILE .. "?t=" .. os.time()
-        local ok_http, response = pcall(http.get, url)
-        if ok_http and response and response.getResponseCode() == 200 then
-            local content = response.readAll()
-            response.close()
-            local func, err = load(content, "manifest", "t", {})
-            if func then
-                manifest = func()
+        local remoteContent = downloadRaw(MANIFEST_FILE)
+        local remoteManifest = parseManifestTable(remoteContent)
+        if remoteManifest then
+            local remoteVer = tonumber(remoteManifest.version) or 0
+            if not localManifest or remoteVer >= localVer then
+                manifest = remoteManifest
+                if isInstalledLocally() then
+                    pcall(writeAtomic, "/installer/manifest.lua", remoteContent)
+                end
                 print("Manifest loaded successfully via HTTP.")
                 return true
             else
-                print("Error parsing manifest Lua: " .. tostring(err))
+                manifest = localManifest
+                print("Using newer local manifest (v" .. tostring(localVer) .. ").")
+                return true
             end
         else
             print("HTTP download unavailable. Checking local manifest...")
         end
     end
 
-    -- Local/Disk Fallback
-    for _, path in ipairs(localPaths) do
-        if fs.exists(path) then
-            local f = fs.open(path, "r")
-            if f then
-                local content = f.readAll()
-                f.close()
-                local func, err = load(content, "manifest", "t", {})
-                if func then
-                    manifest = func()
-                    print("Manifest loaded from local file: " .. path)
-                    return true
-                end
-            end
-        end
+    if localManifest then
+        manifest = localManifest
+        print("Manifest loaded from local file (v" .. tostring(localVer) .. ").")
+        return true
     end
 
     print("Failed to load manifest (HTTP failed and no local manifest found).")
@@ -413,8 +531,9 @@ local function drawWindow(title)
     local fullTitle = "[*] " .. (title or "Master Installer")
     term.write(fullTitle)
     
-    local rightInfo = "v1.6 "
-    if os.getComputerID then rightInfo = string.format("#%d  v1.6 ", os.getComputerID()) end
+    local modeTag = isInstalledLocally() and "[STATION]" or "[LIVE]"
+    local rightInfo = string.format("v%.1f %s ", INSTALLER_VERSION, modeTag)
+    if os.getComputerID then rightInfo = string.format("#%d v%.1f %s ", os.getComputerID(), INSTALLER_VERSION, modeTag) end
     if w > #fullTitle + #rightInfo + 2 then
         term.setCursorPos(w - #rightInfo + 1, 1)
         term.write(rightInfo)
@@ -573,7 +692,7 @@ local function drawMenu(title, options, isCategoryMenu)
         term.setBackgroundColor(theme.titleBg)
         term.setTextColor(theme.titleText)
         term.setCursorPos(1, h)
-        local footer = isCategoryMenu and " [1-6/Arrows] Select | [ENTER] Open | [Q] Exit" or " [1-9/Arrows] Select | [ENTER] Burn Disk | [B/Q] Back"
+        local footer = isCategoryMenu and " [1-9/Arrows] Select | [ENTER] Open | [Q] Exit" or " [1-9/Arrows] Select | [ENTER] Burn Disk | [B/Q] Back"
         term.write(footer .. string.rep(" ", math.max(0, w - #footer)))
 
         -- Pull event (keyboard + mouse)
@@ -644,31 +763,186 @@ end
 --==============================================================================
 
 local function getFileContent(path)
+    local localCandidates = { "/" .. path, path }
+    if path == "installer/Master_Installer.lua" and shell and shell.getRunningProgram then
+        local running = shell.getRunningProgram()
+        if running and running ~= "" and not running:match("^rom/") then
+            table.insert(localCandidates, running)
+        end
+    end
+
+    local function readBestLocal()
+        for _, cand in ipairs(localCandidates) do
+            local c = readLocalFile(cand)
+            if c and #c > 0 then return c end
+        end
+        return nil
+    end
+
     -- 1. Try remote GitHub download first so disks always get the latest version when online
     if http and http.get then
-        local cacheBuster = (os.epoch and os.epoch("utc")) or os.time()
-        local url = GITHUB_REPO_URL .. path .. "?v=" .. tostring(cacheBuster)
         print("Downloading " .. path .. "...")
-        local ok, response = pcall(http.get, url)
-        if ok and response and response.getResponseCode and response.getResponseCode() == 200 then
-            local content = response.readAll()
-            if response.close then pcall(response.close) end
-            if content and #content > 0 then
-                return content
+        local content = downloadRaw(path)
+        if content then
+            -- Anti-downgrade guard for self-files before local changes are pushed to GitHub
+            if path == "installer/Master_Installer.lua" then
+                local rVer = parseInstallerVersion(content)
+                if not rVer or rVer < INSTALLER_VERSION then
+                    local localSelf = readBestLocal()
+                    if localSelf then return localSelf end
+                end
+            elseif path == "installer/manifest.lua" then
+                local rMan = parseManifestTable(content)
+                local lContent = readBestLocal()
+                local lMan = parseManifestTable(lContent)
+                if lMan and (not rMan or (tonumber(lMan.version) or 0) > (tonumber(rMan.version) or 0)) then
+                    return lContent
+                end
             end
+            return content
         end
     end
 
     -- 2. Fallback to local file (offline / bundled mode)
-    if fs.exists(path) then
+    local localContent = readBestLocal()
+    if localContent then
         print("Reading local file " .. path .. "...")
-        local file = fs.open(path, "r")
-        local content = file.readAll()
-        file.close()
-        return content
+        return localContent
     end
 
     return nil
+end
+
+local function checkForSelfUpdate(interactive)
+    if not (http and http.get) then
+        return "offline", "HTTP API unavailable (offline mode)."
+    end
+
+    drawWindow("Auto-Updater")
+    printCentered(7, "Checking GitHub for Master Installer updates...")
+
+    local remoteCode, err = downloadRaw("installer/Master_Installer.lua")
+    if not remoteCode then
+        return "offline", "Could not reach GitHub (" .. tostring(err) .. ")."
+    end
+
+    local syntaxFn = load(remoteCode, "installer/Master_Installer.lua", "t", {})
+    if not syntaxFn then
+        return "error", "Remote installer failed syntax check; update aborted."
+    end
+
+    local remoteVer = parseInstallerVersion(remoteCode)
+    if remoteVer == nil or remoteVer < INSTALLER_VERSION then
+        fetchManifest()
+        return "ahead", string.format("Local v%.1f is newer than GitHub (%s).", INSTALLER_VERSION, remoteVer and ("v" .. tostring(remoteVer)) or "legacy")
+    end
+
+    -- Refresh supporting templates atomically
+    for _, relPath in ipairs({ "installer/install_template.lua", "installer/server_startup_template.lua" }) do
+        local tmplCode = downloadRaw(relPath)
+        if tmplCode and load(tmplCode, relPath, "t", {}) then
+            local localTmpl = readLocalFile("/" .. relPath)
+            if not localTmpl or normalizeEol(tmplCode) ~= normalizeEol(localTmpl) then
+                writeAtomic("/" .. relPath, tmplCode)
+            end
+        end
+    end
+
+    fetchManifest()
+
+    local localCode = readLocalFile(INSTALL_MAIN)
+    if remoteVer > INSTALLER_VERSION or (not localCode) or normalizeEol(remoteCode) ~= normalizeEol(localCode) then
+        local okWrite, writeErr = writeAtomic(INSTALL_MAIN, remoteCode)
+        if not okWrite then
+            return "error", tostring(writeErr)
+        end
+        if not isInstalledLocally() then
+            local startupCode = 'if package and package.path then package.path = "/?.lua;/lib/?.lua;?.lua;" .. package.path end\nshell.run("/installer/Master_Installer.lua")\n'
+            writeAtomic("/startup.lua", startupCode)
+            writeAtomic("/startup", 'if fs.exists("/startup.lua") then shell.run("/startup.lua") else shell.run("startup.lua") end\n')
+        end
+        return "updated", string.format("Updated Master Installer to v%.1f!", remoteVer)
+    end
+
+    return "uptodate", string.format("Master Installer v%.1f is up to date.", INSTALLER_VERSION)
+end
+
+local function installSelfToThisPC()
+    drawWindow("Install Master Installer")
+    printCentered(4, "Install Drunken Master Installer onto this PC?")
+    printCentered(6, "This will install /installer/* and configure /startup.lua so this computer boots directly into Master Installer and auto-updates from GitHub.")
+    printCentered(11, "Press [Y] to confirm or [N]/[Q] to cancel.")
+
+    while true do
+        local ev, p1 = os.pullEvent()
+        if ev == "char" then
+            local ch = p1:lower()
+            if ch == "y" then
+                break
+            elseif ch == "n" or ch == "q" then
+                return false
+            end
+        elseif ev == "key" then
+            if p1 == keys.q or p1 == keys.n or p1 == keys.backspace then
+                return false
+            end
+        end
+    end
+
+    drawWindow("Installing Workstation")
+    printCentered(6, "Downloading and verifying installer files...")
+
+    local staged = {}
+    for _, relPath in ipairs(SELF_FILES) do
+        local content = getFileContent(relPath)
+        if not content or #content == 0 then
+            showMessage("Install Error", "Failed to download or read: " .. relPath, true)
+            return false
+        end
+        if relPath:match("%.lua$") then
+            local fn, synErr = load(content, relPath, "t", {})
+            if not fn then
+                showMessage("Syntax Error", relPath .. ": " .. tostring(synErr), true)
+                return false
+            end
+        end
+        staged[relPath] = content
+    end
+
+    for _, relPath in ipairs(SELF_FILES) do
+        local okW, errW = writeAtomic("/" .. relPath, staged[relPath])
+        if not okW then
+            showMessage("Write Error", tostring(errW), true)
+            return false
+        end
+    end
+
+    local okPath, errPath = writeAtomic("/.program_path", "installer/Master_Installer.lua")
+    if not okPath then
+        showMessage("Write Error", tostring(errPath), true)
+        return false
+    end
+
+    local startupCode = 'if package and package.path then package.path = "/?.lua;/lib/?.lua;?.lua;" .. package.path end\nshell.run("/installer/Master_Installer.lua")\n'
+    local okStartup, errStartup = writeAtomic("/startup.lua", startupCode)
+    if not okStartup then
+        showMessage("Write Error", tostring(errStartup), true)
+        return false
+    end
+
+    local okLegacy, errLegacy = writeAtomic("/startup", 'if fs.exists("/startup.lua") then shell.run("/startup.lua") else shell.run("startup.lua") end\n')
+    if not okLegacy then
+        showMessage("Write Error", tostring(errLegacy), true)
+        return false
+    end
+
+    if os.setComputerLabel then
+        pcall(os.setComputerLabel, "Drunken Master Installer")
+    end
+
+    showMessage("Success", "Master Installer installed on this PC!\nIt will now auto-boot and auto-update.\nPress any key to reboot...", false)
+    os.reboot()
+    return true
 end
 
 local function installToPocketComputer(program, drive)
@@ -996,6 +1270,36 @@ local function mainMenu()
             catId = "all"
         })
 
+        -- Station Self-Install / Update Options
+        if isInstalledLocally() then
+            table.insert(catOptions, {
+                name = "Update Master Installer & Catalog",
+                badge = "[UPDATE]",
+                desc = "Check GitHub for Master Installer and package manifest updates",
+                hardware = "Installed Station Mode",
+                prompt = "Press ENTER to check for updates.",
+                action = "self_update"
+            })
+        else
+            table.insert(catOptions, {
+                name = "Install Master Installer to This PC",
+                badge = "[INSTALL PC]",
+                desc = "Install permanently to this computer with auto-boot & auto-update",
+                hardware = "Dedicated Installer Workstation",
+                prompt = "Press ENTER to install Master Installer onto this PC.",
+                action = "self_install"
+            })
+        end
+
+        table.insert(catOptions, {
+            name = "Create Master Installer Disk",
+            badge = "[BURN DISK]",
+            desc = "Create a bootable floppy disk to set up another installer station",
+            hardware = "Disk Drive + Blank Floppy Disk",
+            prompt = "DISK: Insert blank floppy disk and press ENTER.",
+            action = "burn_self_disk"
+        })
+
         -- Exit Option
         table.insert(catOptions, {
             name = "Exit Installer",
@@ -1006,39 +1310,69 @@ local function mainMenu()
             isExit = true
         })
 
-        local choice = drawMenu("Drunken Master Installer (v18.0)", catOptions, true)
+        local menuTitle = string.format("Drunken Master Installer (v%.1f)", INSTALLER_VERSION)
+        local choice = drawMenu(menuTitle, catOptions, true)
         if not choice or catOptions[choice].isExit then break end
 
         local selectedCat = catOptions[choice]
 
-        -- Submenu loop for chosen category
-        while true do
-            local pkgList = {}
-            if selectedCat.catId == "all" then
-                pkgList = INSTALLABLE_PROGRAMS
+        if selectedCat.action == "self_install" then
+            installSelfToThisPC()
+        elseif selectedCat.action == "self_update" then
+            local status, msg = checkForSelfUpdate(true)
+            if status == "updated" then
+                drawWindow("Auto-Updater")
+                printCentered(7, msg .. " Reloading...")
+                sleep(0.8)
+                shell.run(INSTALL_MAIN, "--updated")
+                return true
             else
-                pkgList = CATEGORY_PACKAGES[selectedCat.catId] or {}
+                buildProgramList()
+                showMessage("Updater", msg, status == "error")
             end
-
-            local subOptions = {}
-            for _, pkg in ipairs(pkgList) do
-                table.insert(subOptions, pkg)
+        elseif selectedCat.action == "burn_self_disk" then
+            local selfPkg = nil
+            for _, pkg in ipairs(INSTALLABLE_PROGRAMS) do
+                if pkg.id == "master_installer" then
+                    selfPkg = pkg
+                    break
+                end
             end
-            table.insert(subOptions, {
-                name = "< Back to Categories",
-                badge = "[BACK]",
-                desc = "Return to the main category selection menu",
-                hardware = "",
-                prompt = "Press ENTER or [B] to return.",
-                isBack = true
-            })
-
-            local subChoice = drawMenu(selectedCat.name, subOptions, false)
-            if not subChoice or subOptions[subChoice].isBack then
-                break
+            if selfPkg then
+                createInstallDisk(selfPkg)
+            else
+                showMessage("Error", "master_installer package not found in manifest.", true)
             end
+        else
+            -- Submenu loop for chosen category
+            while true do
+                local pkgList = {}
+                if selectedCat.catId == "all" then
+                    pkgList = INSTALLABLE_PROGRAMS
+                else
+                    pkgList = CATEGORY_PACKAGES[selectedCat.catId] or {}
+                end
 
-            createInstallDisk(subOptions[subChoice])
+                local subOptions = {}
+                for _, pkg in ipairs(pkgList) do
+                    table.insert(subOptions, pkg)
+                end
+                table.insert(subOptions, {
+                    name = "< Back to Categories",
+                    badge = "[BACK]",
+                    desc = "Return to the main category selection menu",
+                    hardware = "",
+                    prompt = "Press ENTER or [B] to return.",
+                    isBack = true
+                })
+
+                local subChoice = drawMenu(selectedCat.name, subOptions, false)
+                if not subChoice or subOptions[subChoice].isBack then
+                    break
+                end
+
+                createInstallDisk(subOptions[subChoice])
+            end
         end
     end
 end
@@ -1049,9 +1383,45 @@ end
 
 ---
 -- Main application entry point for the Master Installer GUI.
--- Bootstraps the UI, fetches the latest manifest, and presents the installation options.
+-- Bootstraps the UI, checks for self-updates when installed locally,
+-- fetches the latest manifest, and presents the installation options.
 local function main()
-    showSplashScreen()
+    if hasArg("--test-export") then
+        return {
+            INSTALLER_VERSION = INSTALLER_VERSION,
+            INSTALL_MAIN = INSTALL_MAIN,
+            SELF_FILES = SELF_FILES,
+            normalizeEol = normalizeEol,
+            parseInstallerVersion = parseInstallerVersion,
+            parseManifestTable = parseManifestTable,
+            isInstalledLocally = isInstalledLocally,
+            checkForSelfUpdate = checkForSelfUpdate,
+            installSelfToThisPC = installSelfToThisPC,
+            fetchManifest = fetchManifest,
+            getFileContent = getFileContent
+        }
+    end
+
+    if not hasArg("--updated") then
+        showSplashScreen()
+    end
+
+    if isInstalledLocally() then
+        if os.getComputerLabel and not os.getComputerLabel() and os.setComputerLabel then
+            pcall(os.setComputerLabel, "Drunken Master Installer")
+        end
+        if not hasArg("--updated") and not hasArg("--no-update") then
+            local status, msg = checkForSelfUpdate(false)
+            if status == "updated" then
+                drawWindow("Auto-Updater")
+                printCentered(7, msg .. " Reloading...")
+                sleep(0.8)
+                shell.run(INSTALL_MAIN, "--updated")
+                return
+            end
+        end
+    end
+
     if not fetchManifest() then
         drawWindow("Error")
         printCentered(8, "Could not fetch manifest!")
@@ -1060,10 +1430,11 @@ local function main()
         return
     end
     buildProgramList()
-    mainMenu()
+    local reloaded = mainMenu()
+    if reloaded then return end
     drawWindow("Goodbye")
     printCentered(8, "Master Installer shutting down.")
     sleep(1)
 end
 
-main()
+return main()

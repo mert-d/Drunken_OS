@@ -639,6 +639,60 @@ local okAll, errAll = pcall(function()
         kitchen:step()
         assert_eq(env.countInInv("minecraft:barrel_customer", "minecraft:mushroom_stew"), 1, "AE2-assisted Mushroom Stew delivered to Customer Barrel")
     end
+
+    -- 8. 2-Computer Kitchen IPC & Restaurant Manager Verification
+    do
+        local ipcChunk, ipcErr = loadfile("lib/kitchen_ipc.lua")
+        assert_true(ipcChunk ~= nil, "lib/kitchen_ipc.lua compiles cleanly: " .. tostring(ipcErr))
+        local mgrChunk, mgrErr = loadfile("servers/Restaurant_Manager.lua")
+        assert_true(mgrChunk ~= nil, "servers/Restaurant_Manager.lua compiles cleanly: " .. tostring(mgrErr))
+
+        local KitchenIPC = require("lib.kitchen_ipc")
+        local env, kitchen = createKitchenEnv()
+        env.meStock = {
+            ["minecraft:brown_mushroom"] = 1,
+            ["minecraft:red_mushroom"]   = 1,
+            ["minecraft:bowl"]           = 1,
+        }
+        kitchen.cfg.freeMode = false
+        kitchen.recipes["minecraft:mushroom_stew"].price = 25
+        kitchen:refreshAvailability(true)
+
+        local snap = KitchenIPC.buildMenuSnapshot(kitchen)
+        assert_true(type(snap) == "table" and type(snap.items) == "table" and #snap.items >= 100, "buildMenuSnapshot exports all recipes")
+        assert_eq(snap.availabilityKnown, true, "Snapshot preserves availabilityKnown")
+
+        local paidMenu = KitchenIPC.buildClientMenu(snap, { onlyAvailable = true, freeMode = false })
+        local foundStew = nil
+        for _, e in ipairs(paidMenu) do
+            if e.type == "item" and e.id == "minecraft:mushroom_stew" then foundStew = e; break end
+        end
+        assert_true(foundStew ~= nil, "buildClientMenu includes available Mushroom Stew")
+        assert_eq(foundStew.price, 25, "buildClientMenu preserves paid price")
+
+        local freeMenu = KitchenIPC.buildClientMenu(snap, { onlyAvailable = true, freeMode = true })
+        for _, e in ipairs(freeMenu) do
+            if e.type == "item" and e.id == "minecraft:mushroom_stew" then
+                assert_eq(e.price, 0, "buildClientMenu zeroes price in freeMode")
+            end
+        end
+
+        local idx = KitchenIPC.indexSnapshot(snap)
+        local okOrd, totalOrd, summaryOrd = KitchenIPC.validateOrderItems(idx, {
+            { id = "minecraft:mushroom_stew", qty = 2 }
+        }, { hideUnavailable = true, freeMode = false })
+        assert_true(okOrd, "validateOrderItems accepts available dish")
+        assert_eq(totalOrd, 50, "validateOrderItems computes 2x25=50 total")
+        assert_true(type(summaryOrd) == "string" and summaryOrd:find("Mushroom Stew", 1, true) ~= nil, "validateOrderItems builds summary")
+
+        local okMiss, errMiss = KitchenIPC.validateOrderItems(idx, {
+            { id = "farmersdelight:beef_stew", qty = 1 }
+        }, { hideUnavailable = true, freeMode = false })
+        assert_eq(okMiss, false, "validateOrderItems rejects unavailable dish when hideUnavailable=true: " .. tostring(errMiss))
+
+        local manifest = dofile("manifest.lua")
+        assert_true(manifest and manifest.packages and manifest.packages.restaurant_manager ~= nil, "manifest.lua contains restaurant_manager package")
+    end
 end)
 
 restoreGlobals()

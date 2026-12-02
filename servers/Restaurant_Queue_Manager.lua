@@ -20,6 +20,7 @@ package.path = "/?.lua;/lib/?.lua;/lib/?/init.lua;"
     .. package.path
 
 local KitchenCore = require("lib.kitchen_core")
+local KitchenIPC  = require("lib.kitchen_ipc")
 local okTheme, sharedTheme = pcall(require, "lib.theme")
 
 --==============================================================================
@@ -55,6 +56,9 @@ local theme = {
 local kitchen = nil
 local bankServerId = nil
 local rednetOpen = false
+local hostingRestaurant = false
+local remoteManagerId = nil
+local remoteManagerLastSeen = 0
 local nextOrderSeq = 1
 local activeOrders = {}   -- { [orderId] = { id, customer, client_id, total, paid, state, createdAt } }
 local orderHistory = {}   -- Ordered list of recent order IDs for display
@@ -122,6 +126,38 @@ local function logActivity(msg, isErr)
     if isErr then flushLogs() end
 end
 
+local function isDelegatedToManager()
+    local mode = (kitchen and kitchen.cfg and kitchen.cfg.operationMode) or "auto"
+    if mode == "kitchen_only" then return true end
+    if mode == "standalone" then return false end
+    return remoteManagerId ~= nil
+end
+
+local function syncRestaurantHosting()
+    if not (rednetOpen and rednet) then return end
+    pcall(rednet.host, KitchenIPC.PROTOCOL, KitchenIPC.HOST_KITCHEN)
+    local delegated = isDelegatedToManager()
+    if delegated and hostingRestaurant then
+        pcall(rednet.unhost, RESTAURANT_PROTOCOL)
+        hostingRestaurant = false
+        lastKioskSig = nil
+    elseif (not delegated) and (not hostingRestaurant) then
+        pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
+        hostingRestaurant = true
+        lastKioskSig = nil
+    end
+end
+
+local function pushSnapshotToManager(targetId)
+    if not (rednetOpen and rednet and kitchen) then return end
+    local tid = targetId or remoteManagerId or (kitchen.cfg and kitchen.cfg.managerId)
+    if type(tid) ~= "number" then return end
+    pcall(rednet.send, tid, {
+        type     = "menu_snapshot",
+        snapshot = KitchenIPC.buildMenuSnapshot(kitchen),
+    }, KitchenIPC.PROTOCOL)
+end
+
 local function openBestModem()
     if not (peripheral and rednet) then return false, nil end
     local opened = {}
@@ -145,8 +181,8 @@ local function openBestModem()
         end
     end
     if #opened > 0 then
-        pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
         rednetOpen = true
+        syncRestaurantHosting()
         return true, primary or table.concat(opened, ",")
     end
     return false, nil
@@ -234,6 +270,13 @@ local function notifyOrderDelivered(orderId)
     if not recOrd then return end
     recOrd.state = "DELIVERED"
     logActivity(string.format("Teslim edildi: %s (%s)", orderId, recOrd.customer))
+    if rednetOpen and (recOrd.remoteManagerId or remoteManagerId) then
+        local mgrId = recOrd.remoteManagerId or remoteManagerId
+        pcall(rednet.send, mgrId, {
+            type     = "order_delivered",
+            order_id = orderId,
+        }, KitchenIPC.PROTOCOL)
+    end
     if rednetOpen and recOrd.client_id then
         pcall(rednet.send, recOrd.client_id, {
             type     = "order_status",
@@ -393,6 +436,107 @@ function handlers.ping(senderId)
 end
 
 --==============================================================================
+-- Kitchen <-> Restaurant Manager IPC Handlers
+--==============================================================================
+
+local ipcHandlers = {}
+
+function ipcHandlers.manager_hello(senderId)
+    local prev = remoteManagerId
+    remoteManagerId = senderId
+    remoteManagerLastSeen = os.clock and os.clock() or 0
+    if kitchen and kitchen.cfg and kitchen.cfg.managerId ~= senderId then
+        kitchen.cfg.managerId = senderId
+        kitchen:saveConfig()
+    end
+    syncRestaurantHosting()
+    if prev ~= senderId then
+        logActivity("Restaurant Manager baglandi (#" .. tostring(senderId) .. ")")
+    end
+    pushSnapshotToManager(senderId)
+end
+
+function ipcHandlers.request_snapshot(senderId)
+    remoteManagerLastSeen = os.clock and os.clock() or 0
+    if not remoteManagerId then
+        remoteManagerId = senderId
+        syncRestaurantHosting()
+    end
+    pushSnapshotToManager(senderId)
+end
+
+function ipcHandlers.manager_ping(senderId)
+    remoteManagerLastSeen = os.clock and os.clock() or 0
+    rednet.send(senderId, { type = "kitchen_pong" }, KitchenIPC.PROTOCOL)
+end
+
+function ipcHandlers.update_menu_item(senderId, message)
+    local rec = message.id and kitchen and kitchen.recipes and kitchen.recipes[message.id]
+    if rec then
+        if message.onMenu ~= nil then rec.onMenu = (message.onMenu == true) end
+        if message.price ~= nil then rec.price = math.max(0, tonumber(message.price) or rec.price or 0) end
+        kitchen:saveRecipes()
+        logActivity(string.format("Menu guncellendi (#%s): %s", tostring(senderId), tostring(rec.name or rec.key)))
+    end
+    pushSnapshotToManager(senderId)
+end
+
+function ipcHandlers.dispatch_order(senderId, message)
+    remoteManagerId = senderId
+    remoteManagerLastSeen = os.clock and os.clock() or 0
+    syncRestaurantHosting()
+
+    local orderId = tostring(message.order_id or generateOrderId())
+    local customer = tostring(message.customer or "Misafir")
+    local items = message.items
+
+    local okEnq, enqRes = kitchen:enqueueCustomerOrder({
+        id       = orderId,
+        customer = customer,
+        items    = items,
+    })
+
+    if not okEnq then
+        local reason = tostring(enqRes or "Mutfak hatasi")
+        logActivity(string.format("IPC siparis red (%s): %s", orderId, reason), true)
+        rednet.send(senderId, {
+            type     = "order_ack",
+            order_id = orderId,
+            accepted = false,
+            reason   = reason,
+        }, KitchenIPC.PROTOCOL)
+        return
+    end
+
+    local state = (type(enqRes) == "table" and enqRes.state) or "COOKING"
+    activeOrders[orderId] = {
+        id              = orderId,
+        customer        = customer,
+        remoteManagerId = senderId,
+        items           = items,
+        summary         = formatOrderSummary(items),
+        total           = tonumber(message.total) or 0,
+        paid            = message.paid == true,
+        state           = state,
+        createdAt       = os.epoch and os.epoch("utc") or 0,
+    }
+    table.insert(orderHistory, 1, orderId)
+    while #orderHistory > 12 do table.remove(orderHistory) end
+
+    logActivity(string.format("Siparis alindi [Mgr#%d]: %s (%s)", senderId, orderId, customer))
+    rednet.send(senderId, {
+        type     = "order_ack",
+        order_id = orderId,
+        accepted = true,
+        state    = state,
+    }, KitchenIPC.PROTOCOL)
+
+    if state == "DELIVERED" then
+        notifyOrderDelivered(orderId)
+    end
+end
+
+--==============================================================================
 -- External Dual Monitors (Kitchen KDS Monitor & Customer Kiosk Monitor)
 --==============================================================================
 
@@ -412,6 +556,9 @@ local function getKitchenMonitorName()
 end
 
 local function getCustomerMonitorName()
+    if isDelegatedToManager() then
+        return nil
+    end
     local name = kitchen.cfg.customerMonitor
     if not (type(name) == "string" and name ~= "" and peripheral.isPresent(name)) then
         -- Single-monitor backwards compatibility: auto-pick only if neither monitor is explicitly assigned
@@ -1091,6 +1238,16 @@ local function buildSettingsRows()
           cycle = function() kitchen.cfg.hideUnavailable = (kitchen.cfg.hideUnavailable == false); lastKioskSig = nil end },
         { label = "AE2 Oto-Craft",        val = (kitchen.cfg.useMeAutocraft ~= false) and "EVET" or "HAYIR",
           cycle = function() kitchen.cfg.useMeAutocraft = (kitchen.cfg.useMeAutocraft == false) end },
+        { label = "Calisma Modu",         val = tostring(kitchen.cfg.operationMode or "auto"),
+          cycle = function(dir)
+              local modes = { "auto", "kitchen_only", "standalone" }
+              local cur = kitchen.cfg.operationMode or "auto"
+              local idx = 1
+              for i, m in ipairs(modes) do if m == cur then idx = i; break end end
+              idx = ((idx - 1 + (dir or 1)) % #modes) + 1
+              kitchen.cfg.operationMode = modes[idx]
+              syncRestaurantHosting()
+          end },
         { label = "Restoran Adi",         val = tostring(kitchen.cfg.restaurantName or ""), editField = "restaurantName" },
         { label = "Banka Sahibi (Owner)", val = tostring(kitchen.cfg.ownerUsername or ""),  editField = "ownerUsername" },
     }
@@ -1211,6 +1368,17 @@ local function drawMainView(w, h, st)
             local readyCnt, missingCnt = getMenuStockSummary()
             term.setTextColor(missingCnt > 0 and theme.warn or theme.ok)
             term.write(padRight(string.format("Menu: %d hazir / %d eksik", readyCnt, missingCnt), leftW))
+        end
+    end
+    if 16 <= bodyBottom then
+        term.setCursorPos(2, 16)
+        if isDelegatedToManager() then
+            term.setTextColor(theme.ok)
+            local mTxt = remoteManagerId and ("Mgr: #" .. tostring(remoteManagerId) .. " (2-PC)") or "Mgr: Bekleniyor (Kitchen)"
+            term.write(padRight(mTxt, leftW))
+        else
+            term.setTextColor(theme.muted)
+            term.write(padRight("Mod: Standalone (Tek PC)", leftW))
         end
     end
 
@@ -1526,6 +1694,7 @@ local function handleKey(key)
                 logActivity(err, true)
             else
                 logActivity(tostring(imp) .. " yeni tarif ice aktarildi.")
+                pushSnapshotToManager()
             end
         elseif key == keys.x then
             kitchen.lastError = nil
@@ -1564,9 +1733,11 @@ local function handleKey(key)
             menuSel = 1; menuScroll = 0
         elseif key == keys.r then
             pcall(kitchen.refreshAvailability, kitchen, true)
+            pushSnapshotToManager()
             logActivity("Stok yeniden kontrol edildi")
         elseif key == keys.tab or key == keys.b or key == keys.backspace then
             kitchen:saveRecipes()
+            pushSnapshotToManager()
             viewMode = "MAIN"
         end
 
@@ -1610,11 +1781,22 @@ local function main()
 
     local okModem, modemName = openBestModem()
     if okModem then
-        logActivity("Modem acildi (" .. tostring(modemName) .. ") -> " .. RESTAURANT_PROTOCOL)
+        logActivity("Modem acildi (" .. tostring(modemName) .. ") -> " .. RESTAURANT_PROTOCOL .. " / " .. KitchenIPC.PROTOCOL)
         bankServerId = rednet.lookup(BANK_PROTOCOL, "bank.server")
         if bankServerId then
             logActivity("DB Bank bulundu (#" .. tostring(bankServerId) .. ")")
         end
+        local foundMgr = rednet.lookup(KitchenIPC.PROTOCOL, KitchenIPC.HOST_MANAGER)
+        if type(foundMgr) == "number" then
+            remoteManagerId = foundMgr
+            syncRestaurantHosting()
+            logActivity("Restaurant Manager bulundu (#" .. tostring(foundMgr) .. ")")
+        end
+        pcall(rednet.broadcast, {
+            type   = "kitchen_hello",
+            nodeId = kitchen.cfg.nodeId,
+            name   = kitchen.cfg.restaurantName,
+        }, KitchenIPC.PROTOCOL)
     else
         logActivity("Modem yok: Sadece AE2 Autocraft / Yerel Kiosk modu.", true)
     end
@@ -1684,6 +1866,18 @@ local function main()
                     renderAll(true)
                     rearmPollTimer(pollInterval)
                 end
+            elseif proto == KitchenIPC.PROTOCOL and type(message) == "table" and type(message.type) == "string" then
+                local fnIpc = ipcHandlers[message.type]
+                if fnIpc then
+                    local okIpc, errIpc = pcall(fnIpc, senderId, message)
+                    if not okIpc then
+                        logActivity("IPC hatasi (" .. tostring(message.type) .. "): " .. tostring(errIpc), true)
+                    end
+                    runKitchenStep()
+                    flushLogs()
+                    renderAll(true)
+                    rearmPollTimer(pollInterval)
+                end
             elseif proto == KitchenCore.CHEF_PROTOCOL and type(message) == "table" then
                 local prevId = kitchen.cfg.chefTurtleId
                 local okChef, evChef = kitchen:handleChefMessage(senderId, message)
@@ -1703,7 +1897,10 @@ local function main()
             local res = handleKey(p1)
             if res == "QUIT" then
                 flushLogs()
-                if rednetOpen then pcall(rednet.unhost, RESTAURANT_PROTOCOL) end
+                if rednetOpen then
+                    pcall(rednet.unhost, RESTAURANT_PROTOCOL)
+                    pcall(rednet.unhost, KitchenIPC.PROTOCOL)
+                end
                 term.setBackgroundColor(colors.black)
                 term.setTextColor(colors.white)
                 term.clear()
@@ -1747,7 +1944,7 @@ local function main()
         while true do
             local ev, p1, p2, p3 = os.pullEvent()
             if ev == "rednet_message" then
-                if (p3 == RESTAURANT_PROTOCOL or p3 == KitchenCore.CHEF_PROTOCOL) and type(p2) == "table" then
+                if (p3 == RESTAURANT_PROTOCOL or p3 == KitchenCore.CHEF_PROTOCOL or p3 == KitchenIPC.PROTOCOL) and type(p2) == "table" then
                     enqueueInbox(ev, p1, p2, p3)
                 end
             elseif ev == "key" or ev == "monitor_touch" or ev == "peripheral" or ev == "peripheral_detach" then
@@ -1767,7 +1964,11 @@ local function main()
             if okA and kitchen.availabilityKnown and (r ~= lastReadyCnt or m ~= lastMissingCnt) then
                 lastReadyCnt, lastMissingCnt = r, m
                 logActivity(string.format("Menu stok: %d hazir / %d eksik", r or 0, m or 0))
+                pushSnapshotToManager()
             end
+        end
+        if tickCounter % 60 == 0 then
+            pushSnapshotToManager()
         end
         if tickCounter % 20 == 0 then
             flushLogs()
