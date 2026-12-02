@@ -1419,6 +1419,53 @@ local function consumeIngredientsToTarget(self, invSlots, reqMap, targetPeriph, 
     return true, movedTotal
 end
 
+local function sweepTurtleToInput(self, tName, hintSlots, importToMeFlag)
+    if type(tName) ~= "string" or tName == "" or not isPeriphPresent(tName) then return end
+    local inputName = self.cfg.inputName
+    local _, curTSlots, _, tListOk = self:getInventoryCounts(tName)
+
+    local function sweepSlot(sNum, remInfo)
+        local cnt = (remInfo and remInfo.count) or 64
+        local mv = pushStackFlexible(tName, inputName, sNum, cnt)
+        if importToMeFlag and mv > 0 and remInfo and remInfo.name then
+            if self:getMeBridgeName() then
+                self:importToMe(remInfo.name, mv, self.cfg.meExportTarget or inputName)
+            elseif isPeriphPresent(self.cfg.ae2Name) then
+                -- Move from inputName to ae2Name if needed
+                local _, inSlotsNow = self:getInventoryCounts(inputName)
+                for _, islot in ipairs(sortedNumericKeys(inSlotsNow)) do
+                    local iinf = inSlotsNow[islot]
+                    if iinf and iinf.name == remInfo.name and iinf.count > 0 then
+                        local pushed = pushStackFlexible(inputName, self.cfg.ae2Name, islot, math.min(iinf.count, mv))
+                        mv = mv - pushed
+                        if mv <= 0 then break end
+                    end
+                end
+            end
+        end
+    end
+
+    if tListOk then
+        for _, sNum in ipairs(sortedNumericKeys(curTSlots)) do
+            local remInfo = curTSlots[sNum]
+            if remInfo and remInfo.count > 0 then
+                sweepSlot(sNum, remInfo)
+            end
+        end
+    elseif type(hintSlots) == "table" then
+        for _, sNum in ipairs(sortedNumericKeys(hintSlots)) do
+            local remInfo = hintSlots[sNum]
+            if remInfo and remInfo.count > 0 then
+                sweepSlot(sNum, remInfo)
+            end
+        end
+    else
+        for sNum = 1, 16 do
+            sweepSlot(sNum, nil)
+        end
+    end
+end
+
 function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
     local st = self.cfg.stations or {}
     local isCust = (dest == "CUSTOMER" or dest == "INTERNAL")
@@ -1526,13 +1573,9 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
     elseif rec.station == "craft_turtle" then
         if not self:isStationReady("craft_turtle") then return false, "Crafty Turtle bagli degil" end
         local tName = st.craftTurtle
-        -- Sweep any leftover items out of the turtle grid before loading a new pattern
-        local _, curTSlots = self:getInventoryCounts(tName)
-        for sNum, remInfo in pairs(curTSlots) do
-            if remInfo and remInfo.count > 0 then
-                pushStackFlexible(tName, inputName, sNum, remInfo.count)
-            end
-        end
+        -- Sweep any leftover items out of all 16 turtle slots before loading a new pattern
+        -- (TurtlePeripheral over Wired Modem does not expose .list(); pullItems handles all 1..16 slots)
+        sweepTurtleToInput(self, tName, nil, false)
 
         if type(rec.grid) == "table" and next(rec.grid) ~= nil then
             for _, targetSlot in ipairs(sortedNumericKeys(rec.grid)) do
@@ -1605,17 +1648,20 @@ function KitchenCore:handleChefMessage(senderId, msg)
         if tJob and (not msg.job_id or msg.job_id == tJob.jobId) then
             if msg.ok then
                 tJob.craftAck = true
+                if type(msg.slots) == "table" then
+                    tJob.reportedSlots = msg.slots
+                else
+                    tJob.reportedSlots = {
+                        [tonumber(msg.output_slot) or 4] = {
+                            name  = tJob.recipe.result,
+                            count = tJob.recipe.resultCount or 1
+                        }
+                    }
+                end
             else
                 self.lastError = "Crafty Turtle basarisiz (" .. tostring(tJob.recipe.name) .. "): " .. tostring(msg.reason or "tarif hatasi")
                 local tName = self.cfg.stations and self.cfg.stations.craftTurtle
-                if tName and isPeriphPresent(tName) then
-                    local _, curTSlots = self:getInventoryCounts(tName)
-                    for sNum, remInfo in pairs(curTSlots) do
-                        if remInfo and remInfo.count > 0 then
-                            pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
-                        end
-                    end
-                end
+                sweepTurtleToInput(self, tName, msg.slots, false)
                 self.stationJobs.craft_turtle = nil
             end
         end
@@ -1818,7 +1864,10 @@ function KitchenCore:pollActiveStations()
     local tJob = self.stationJobs.craft_turtle
     if tJob then
         local tName = st.craftTurtle
-        local _, tSlots = self:getInventoryCounts(tName)
+        local _, tSlots, _, tListOk = self:getInventoryCounts(tName)
+        if not tListOk and tJob.craftAck then
+            tSlots = tJob.reportedSlots or {}
+        end
         local foundSlot, foundInf = nil, nil
         for _, s in ipairs(sortedNumericKeys(tSlots)) do
             local inf = tSlots[s]
@@ -1829,20 +1878,17 @@ function KitchenCore:pollActiveStations()
         end
         if foundSlot and foundInf then
             if self:routeFinishedOutput(tJob, tName, foundSlot, foundInf.name, foundInf.count) then
-                local _, remSlots = self:getInventoryCounts(tName)
-                for _, sNum in ipairs(sortedNumericKeys(remSlots)) do
-                    local remInfo = remSlots[sNum]
-                    if remInfo and remInfo.count > 0 then
-                        if self:getMeBridgeName() then
-                            local mv = pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
-                            if mv > 0 then
-                                self:importToMe(remInfo.name, mv, self.cfg.meExportTarget or self.cfg.inputName)
-                            end
-                        elseif isPeriphPresent(self.cfg.ae2Name) then
-                            pushStackFlexible(tName, self.cfg.ae2Name, sNum, remInfo.count)
-                        else
-                            pushStackFlexible(tName, self.cfg.inputName, sNum, remInfo.count)
+                if tListOk then
+                    sweepTurtleToInput(self, tName, nil, true)
+                elseif type(tJob.reportedSlots) == "table" then
+                    local remHint = {}
+                    for sNum, remInfo in pairs(tJob.reportedSlots) do
+                        if sNum ~= foundSlot and remInfo and remInfo.count > 0 then
+                            remHint[sNum] = remInfo
                         end
+                    end
+                    if next(remHint) ~= nil then
+                        sweepTurtleToInput(self, tName, remHint, true)
                     end
                 end
                 self.stationJobs.craft_turtle = nil

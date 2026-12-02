@@ -40,6 +40,18 @@ local function selectBestOutputSlot(preferred)
     return preferred or 4
 end
 
+local function getSlotSnapshot()
+    local snap = {}
+    if not (turtle and turtle.getItemDetail) then return snap end
+    for s = 1, 16 do
+        local d = turtle.getItemDetail(s)
+        if d and d.name and (d.count or 0) > 0 then
+            snap[s] = { name = d.name, count = d.count }
+        end
+    end
+    return snap
+end
+
 local totalCrafted = 0
 local lastJobText = "Bekleniyor..."
 local lastErrText = nil
@@ -144,7 +156,7 @@ local function main()
             if proto == CHEF_PROTOCOL and type(msg) == "table" then
                 if msg.type == "craft_now" then
                     serverId = sender
-                    selectBestOutputSlot(tonumber(msg.output_slot) or 4)
+                    local outSlot = selectBestOutputSlot(tonumber(msg.output_slot) or 4)
                     local okCraft, craftErr = turtle.craft()
                     if okCraft then
                         totalCrafted = totalCrafted + 1
@@ -156,11 +168,13 @@ local function main()
                         addLog("Craft HATA: " .. lastErrText)
                     end
                     pcall(rednet.send, sender, {
-                        type      = "craft_done",
-                        job_id    = msg.job_id,
-                        ok        = (okCraft == true),
-                        reason    = craftErr,
-                        turtle_id = os.getComputerID and os.getComputerID() or 0
+                        type        = "craft_done",
+                        job_id      = msg.job_id,
+                        ok          = (okCraft == true),
+                        reason      = craftErr,
+                        output_slot = outSlot,
+                        slots       = getSlotSnapshot(),
+                        turtle_id   = os.getComputerID and os.getComputerID() or 0
                     }, CHEF_PROTOCOL)
                     drawScreen(modems)
                 elseif msg.type == "ping" then

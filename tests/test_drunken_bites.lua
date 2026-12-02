@@ -693,6 +693,67 @@ local okAll, errAll = pcall(function()
         local manifest = dofile("manifest.lua")
         assert_true(manifest and manifest.packages and manifest.packages.restaurant_manager ~= nil, "manifest.lua contains restaurant_manager package")
     end
+
+    -- 9. Real CC:Tweaked TurtlePeripheral (no .list(), no .pushItems()) Sweep & Craft Extraction
+    do
+        local env, kitchen = createKitchenEnv()
+        kitchen.cfg.stations.craftTurtle = "turtle_0"
+        kitchen:handleChefMessage(19, { type = "chef_hello", turtle_id = 19 })
+
+        -- Wrap peripheral.call so turtle_0 strictly forbids .list() and .pushItems()
+        local origCall = _G.peripheral.call
+        _G.peripheral.call = function(name, method, ...)
+            if name == "turtle_0" and (method == "list" or method == "pushItems") then
+                error("No such method: " .. tostring(method))
+            end
+            return origCall(name, method, ...)
+        end
+
+        -- Seed stray leftover items in turtle_0 (slot 4 & slot 9) that caused "No matching recipes"
+        env.invs["turtle_0"].slots[4] = { name = "minecraft:milk_bucket", count = 1 }
+        env.invs["turtle_0"].slots[9] = { name = "mysticalagriculture:cow_essence", count = 1 }
+
+        -- Stock ingredients for Milk Bucket (cow_essence x4 + bucket x1) in ME
+        env.meStock = {
+            ["mysticalagriculture:cow_essence"] = 4,
+            ["minecraft:bucket"]                = 1,
+        }
+        kitchen:refreshAvailability(true)
+        assert_eq(kitchen:isRecipeAvailable("craft:minecraft:milk_bucket"), true, "Milk Bucket recipe available via Crafty Turtle")
+
+        local okOrd, errOrd = kitchen:enqueueCustomerOrder({
+            id       = "ORD-TURTLE-NO-LIST",
+            customer = "MuhendizBey",
+            items    = { { id = "craft:minecraft:milk_bucket", qty = 1 } }
+        })
+        assert_true(okOrd, "Order accepted for TurtlePeripheral without .list(): " .. tostring(errOrd))
+
+        kitchen:step()
+        local job = kitchen.stationJobs.craft_turtle
+        assert_true(job ~= nil, "Crafty Turtle job started")
+        -- Verify stray slots were swept to input barrel BEFORE loading pattern
+        assert_eq(env.countInInv("minecraft:barrel_input", "minecraft:milk_bucket"), 1, "Leftover milk_bucket swept from turtle slot 4 via pullItems")
+        assert_eq(env.countInInv("turtle_0", "mysticalagriculture:cow_essence"), 4, "Exactly 4x cow_essence loaded into empty turtle")
+        assert_eq(env.countInInv("turtle_0", "minecraft:bucket"), 1, "Exactly 1x bucket loaded into turtle")
+
+        -- Simulate Chef_Turtle crafting -> slot 4 becomes milk_bucket, grid cleared, craft_done sends slots
+        for s = 1, 16 do env.invs["turtle_0"].slots[s] = nil end
+        env.invs["turtle_0"].slots[4] = { name = "minecraft:milk_bucket", count = 1 }
+        kitchen:handleChefMessage(19, {
+            type        = "craft_done",
+            job_id      = job.jobId,
+            ok          = true,
+            output_slot = 4,
+            slots       = { [4] = { name = "minecraft:milk_bucket", count = 1 } }
+        })
+
+        kitchen:step()
+        assert_true(kitchen.stationJobs.craft_turtle == nil, "Crafty Turtle job completed via reportedSlots")
+        assert_eq(env.countInInv("minecraft:barrel_customer", "minecraft:milk_bucket"), 1, "Milk Bucket delivered to Customer Barrel via pullItems")
+        assert_eq(env.countInInv("turtle_0", "minecraft:milk_bucket"), 0, "Turtle slot 4 emptied after delivery")
+
+        _G.peripheral.call = origCall
+    end
 end)
 
 restoreGlobals()
