@@ -928,11 +928,26 @@ local function pickFromPool(self, pool, matcher, needed)
     return picks, needed
 end
 
+function KitchenCore:isHopperPotIncompatible(rec)
+    if type(rec) ~= "table" or rec.station ~= "cooking_pot" then return false end
+    local potTop = self.cfg and self.cfg.stations and self.cfg.stations.potTop
+    if not nameOrTypeContains(potTop, "hopper") then return false end
+    for _, qty in pairs(rec.ingredients or {}) do
+        if (tonumber(qty) or 0) > 1 then
+            return true
+        end
+    end
+    return false
+end
+
 function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOut, depth, meCraftsOut, visited)
     depth = depth or 0
     if depth > 4 then return false, "Tarif derinligi asildi: " .. tostring(rec.name) end
     visited = visited or {}
     if visited[rec.key] then return false, "Dongusel tarif: " .. tostring(rec.name) end
+    if self:isHopperPotIncompatible(rec) then
+        return false, "Hopper ayni malzemeden 2+ desteklemez: " .. tostring(rec.name)
+    end
     if not self:isStationReady(rec.station) then
         return false, "Istasyon hazir degil: " .. tostring(rec.station)
     end
@@ -985,7 +1000,7 @@ function KitchenCore:planCustomerRecipe(rec, qty, simMePool, exportsOut, tasksOu
         local function resolveMissingMatcher(matcher, remNeeded, errPrefix)
             local subCandidates = self:findRecipesProducing(matcher)
             for _, subRec in ipairs(subCandidates) do
-                if not branchVis[subRec.key] and self:isStationReady(subRec.station) then
+                if not branchVis[subRec.key] and not self:isHopperPotIncompatible(subRec) and self:isStationReady(subRec.station) then
                     local snapPool = deepCopy(simMePool)
                     local snapExp = deepCopy(exportsOut)
                     local snapMe = deepCopy(meCraftsOut)
@@ -1075,7 +1090,7 @@ function KitchenCore:listMissingForRecipe(rec, pool, fallbackErr)
 
     local function canCraftOrSub(matcher, remNeeded)
         for _, sub in ipairs(self:findRecipesProducing(matcher)) do
-            if sub.key ~= rec.key and self:isStationReady(sub.station) and self:planCustomerRecipe(sub, remNeeded, deepCopy(pool or {}), {}, {}, 1, {}, { [rec.key] = true }) then
+            if sub.key ~= rec.key and not self:isHopperPotIncompatible(sub) and self:isStationReady(sub.station) and self:planCustomerRecipe(sub, remNeeded, deepCopy(pool or {}), {}, {}, 1, {}, { [rec.key] = true }) then
                 return true
             end
         end
@@ -1124,7 +1139,12 @@ function KitchenCore:refreshAvailability(force)
         local readyCnt, missingCnt = 0, 0
         for _, rec in pairs(self.recipes) do
             if rec.onMenu then
-                if self:isRecipeAvailable(rec.key) then readyCnt = readyCnt + 1 else missingCnt = missingCnt + 1 end
+                local a = self.availability[rec.key]
+                if self:isRecipeAvailable(rec.key) then
+                    readyCnt = readyCnt + 1
+                elseif not (a and a.hopperExcluded) then
+                    missingCnt = missingCnt + 1
+                end
             end
         end
         return readyCnt, missingCnt
@@ -1190,6 +1210,8 @@ function KitchenCore:refreshAvailability(force)
                 elseif self.cfg.useMeAutocraft ~= false and meOk and craftable[rec.result] then
                     result[key] = { ok = true, viaMeCraft = true }
                     if rec.onMenu then readyCnt = readyCnt + 1 end
+                elseif self:isHopperPotIncompatible(rec) then
+                    result[key] = { ok = false, missing = {}, hopperExcluded = true }
                 else
                     result[key] = { ok = false, missing = self:listMissingForRecipe(rec, pool, errPlan) }
                     if rec.onMenu then missingCnt = missingCnt + 1 end

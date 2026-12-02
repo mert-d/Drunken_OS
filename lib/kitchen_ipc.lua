@@ -52,7 +52,7 @@ function KitchenIPC.buildMenuSnapshot(kitchen)
         if rec.onMenu then
             if isAvail then
                 readyCount = readyCount + 1
-            else
+            elseif not (av and av.hopperExcluded) then
                 missingCount = missingCount + 1
             end
         end

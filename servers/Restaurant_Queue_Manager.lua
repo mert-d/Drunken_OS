@@ -801,10 +801,12 @@ local function getMenuStockSummary()
             if kitchen:isRecipeAvailable(rec.key) then
                 readyCnt = readyCnt + 1
             else
-                missingCnt = missingCnt + 1
                 local av = kitchen.availability and kitchen.availability[rec.key]
-                local miss = (av and av.missing) or {}
-                table.insert(missingList, { name = rec.name or rec.key, missing = miss })
+                if not (av and av.hopperExcluded) then
+                    missingCnt = missingCnt + 1
+                    local miss = (av and av.missing) or {}
+                    table.insert(missingList, { name = rec.name or rec.key, missing = miss })
+                end
             end
         end
     end

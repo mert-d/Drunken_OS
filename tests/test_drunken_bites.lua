@@ -754,6 +754,39 @@ local okAll, errAll = pcall(function()
 
         _G.peripheral.call = origCall
     end
+
+    -- 10. Hopper-Incompatible Multi-Duplicate Cooking Pot Recipe Exclusion
+    do
+        local env, kitchen = createKitchenEnv()
+        env.invs["minecraft:hopper_0"] = { slots = {}, maxSlots = 5 }
+        kitchen.cfg.stations.potTop = "minecraft:hopper_0"
+        env.meStock = {
+            ["minecraft:beetroot"] = 3,
+            ["farmersdelight:rice"] = 1,
+            ["minecraft:bowl"] = 2,
+        }
+        kitchen:refreshAvailability(true)
+
+        assert_eq(kitchen:isRecipeAvailable("minecraft:beetroot_soup"), false, "Beetroot Soup excluded when potTop is Hopper")
+        assert_eq(kitchen.availability["minecraft:beetroot_soup"].hopperExcluded, true, "Marked hopperExcluded=true")
+        assert_eq(kitchen:isRecipeAvailable("farmersdelight:cooked_rice"), true, "Cooked Rice remains available with Hopper")
+
+        local clientMenu = kitchen:getMenuItems({ onlyAvailable = true })
+        local sawBeet, sawRice = false, false
+        for _, entry in ipairs(clientMenu) do
+            if entry.id == "minecraft:beetroot_soup" then sawBeet = true end
+            if entry.id == "farmersdelight:cooked_rice" then sawRice = true end
+        end
+        assert_eq(sawBeet, false, "Beetroot Soup hidden from customer menu with Hopper")
+        assert_eq(sawRice, true, "Cooked Rice visible in customer menu with Hopper")
+
+        local okBeet, errBeet = kitchen:enqueueCustomerOrder({
+            id       = "ORD-HOPPER-EXCL",
+            customer = "MuhendizBey",
+            items    = { { id = "minecraft:beetroot_soup", qty = 1 } }
+        })
+        assert_eq(okBeet, false, "Order rejected for Hopper-incompatible Beetroot Soup: " .. tostring(errBeet))
+    end
 end)
 
 restoreGlobals()
