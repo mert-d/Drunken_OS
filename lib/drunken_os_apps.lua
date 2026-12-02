@@ -58,12 +58,34 @@ function apps.loginOrRegister(context)
     local options = {"Login", "Register", "Exit"}
     local selected = 1
     while not getParent(context).username do
+        local w, h = context.getSafeSize()
         context.drawWindow("Welcome")
+        term.setCursorPos(2, 3)
+        term.setTextColor(context.theme.mutedText or colors.lightGray)
+        term.write("Drunken OS Mobile")
         context.drawMenu(options, selected, 2, 5)
-        local event, key = os.pullEvent("key")
-        if key == keys.up then selected = (selected == 1) and #options or selected - 1
-        elseif key == keys.down then selected = (selected == #options) and 1 or selected + 1
-        elseif key == keys.enter then
+        term.setCursorPos(2, h - 1)
+        term.setTextColor(context.theme.mutedText or colors.lightGray)
+        term.write("Tap or Enter to select")
+
+        local event, p1, p2, p3 = os.pullEvent()
+        local activate = false
+        if event == "key" then
+            if p1 == keys.up then selected = (selected == 1) and #options or selected - 1
+            elseif p1 == keys.down then selected = (selected == #options) and 1 or selected + 1
+            elseif p1 == keys.enter then activate = true end
+        elseif event == "mouse_scroll" then
+            if p1 < 0 then selected = (selected == 1) and #options or selected - 1
+            else selected = (selected == #options) and 1 or selected + 1 end
+        elseif event == "mouse_click" then
+            local clickedIdx = p3 - 5 + 1
+            if clickedIdx >= 1 and clickedIdx <= #options then
+                selected = clickedIdx
+                activate = true
+            end
+        end
+
+        if activate then
             if selected == 1 then
                 context.drawWindow("Login")
                 local user = context.readInput("Username: ", 5, false)

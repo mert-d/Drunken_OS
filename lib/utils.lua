@@ -43,99 +43,68 @@ end
 function utils.drawWindow(title, context)
     local w, h = term.getSize()
     local t = (context and context.theme) or theme
-    local isColor = not term.isColor or term.isColor()
-    
-    local bgCol = isColor and (t.bg or colors.black) or colors.black
-    local textCol = isColor and (t.text or colors.white) or colors.white
-    local titleBg = isColor and (t.titleBg or colors.blue) or colors.black
-    local titleText = isColor and (t.titleText or colors.white) or colors.white
-    
-    term.setBackgroundColor(bgCol)
-    term.clear()
-    
-    -- 1. Top Status Bar
-    term.setCursorPos(1, 1)
-    term.setBackgroundColor(titleBg)
-    term.clearLine()
-    term.setTextColor(titleText)
-    
-    -- Calculate Clock
+    local isC = not term.isColor or term.isColor()
+    local parent = context and context.parent
+    local bg = isC and (t.bg or colors.black) or colors.black
+    local fg = isC and (t.text or colors.white) or colors.white
+    local tBg = isC and (t.titleBg or colors.gray) or colors.black
+    local tFg = isC and (t.titleText or colors.white) or colors.white
+    local bBg = isC and (t.statusBarBg or tBg) or colors.black
+    local bFg = isC and (t.statusBarText or tFg or colors.white) or colors.white
+
+    term.setBackgroundColor(bg); term.clear()
+    term.setCursorPos(1, 1); term.setBackgroundColor(tBg); term.clearLine(); term.setTextColor(tFg)
+
     local timeStr = ""
     if os.time and textutils and textutils.formatTime then
-        pcall(function() timeStr = textutils.formatTime(os.time(), false) end)
+        pcall(function() timeStr = textutils.formatTime(os.time(), w <= 30) end)
     elseif os.date then
         pcall(function() timeStr = os.date("%H:%M") end)
     end
-    
-    -- Unread Mail Badge
-    local unread = (context and context.unreadMails) or (context and context.state and context.state.unreadMails) or 0
-    local badgeStr = (unread > 0) and (" (" .. unread .. ")") or ""
-    
+
+    local unread = (context and context.unreadMails) or (parent and parent.unreadCount)
+        or (context and context.state and (context.state.unreadCount or context.state.unreadMails)) or 0
+    local loc = (context and context.location) or (parent and parent.location)
+
     if w <= 30 then
-        -- Pocket Screen (26x20) Layout
-        local rightInfo = timeStr .. badgeStr
-        local maxTitleLen = w - #rightInfo - 2
-        local displayTitle = (title or "Drunken OS")
-        if #displayTitle > maxTitleLen and maxTitleLen > 3 then
-            displayTitle = displayTitle:sub(1, maxTitleLen - 2) .. ".."
-        end
-        term.setCursorPos(1, 1)
-        term.write(" " .. displayTitle)
-        if #rightInfo > 0 then
-            term.setCursorPos(w - #rightInfo, 1)
-            term.write(rightInfo .. " ")
+        local mailStr = (unread > 0) and ("@" .. unread .. " ") or ""
+        local rStr = mailStr .. timeStr
+        local maxT = w - #rStr - 2
+        local dT = title or "Drunken OS"
+        if #dT > maxT and maxT > 3 then dT = dT:sub(1, maxT - 2) .. ".." end
+        term.setCursorPos(2, 1); term.write(dT)
+        if #rStr > 0 then
+            term.setCursorPos(w - #rStr, 1)
+            if unread > 0 then
+                term.setTextColor(isC and (t.accent or colors.yellow) or colors.white)
+                term.write(mailStr); term.setTextColor(tFg)
+            end
+            term.write(timeStr)
         end
     else
-        -- Desktop Screen (51x19) Layout
-        term.setCursorPos(2, 1)
-        term.write("[*] " .. (title or "Drunken OS"))
-        
-        local rightParts = {}
-        if rednet and rednet.isOpen and rednet.isOpen() then
-            table.insert(rightParts, "[NET]")
-        end
-        if context and context.location and context.location.x then
-            table.insert(rightParts, string.format("GPS:%d,%d", math.floor(context.location.x), math.floor(context.location.z or 0)))
-        end
-        if #badgeStr > 0 then
-            table.insert(rightParts, "Mail" .. badgeStr)
-        end
-        if #timeStr > 0 then
-            table.insert(rightParts, timeStr)
-        end
-        
-        local rightInfo = table.concat(rightParts, " ") .. " "
-        if #rightInfo > 1 then
-            term.setCursorPos(w - #rightInfo, 1)
-            term.write(rightInfo)
-        end
+        term.setCursorPos(2, 1); term.write("[*] " .. (title or "Drunken OS"))
+        local rp = {}
+        if rednet and rednet.isOpen and rednet.isOpen() then table.insert(rp, "[NET]") end
+        if loc and loc.x then table.insert(rp, string.format("GPS:%d,%d", math.floor(loc.x), math.floor(loc.z or 0))) end
+        if unread > 0 then table.insert(rp, "Mail(" .. unread .. ")") end
+        if #timeStr > 0 then table.insert(rp, timeStr) end
+        local rInfo = table.concat(rp, " ") .. " "
+        if #rInfo > 1 then term.setCursorPos(w - #rInfo + 1, 1); term.write(rInfo) end
     end
-    
-    -- 2. Bottom Toast / Status Bar
-    term.setCursorPos(1, h)
-    term.setBackgroundColor(titleBg)
-    term.clearLine()
-    
-    local toast = context and (context.toast or context.statusMessage)
-    if toast and #toast > 0 then
-        term.setTextColor(isColor and (t.highlightText or colors.yellow) or colors.white)
-        term.setCursorPos(1, h)
-        local displayToast = " " .. toast .. " "
-        if #displayToast > w then displayToast = displayToast:sub(1, w) end
-        term.write(displayToast)
-    else
-        term.setTextColor(isColor and (t.mutedText or colors.lightGray) or colors.white)
-        term.setCursorPos(2, h)
-        if w <= 30 then
-            term.write("Tap or Arrows to navigate")
+
+    if not (context and context.hideFooter) then
+        term.setCursorPos(1, h); term.setBackgroundColor(bBg); term.clearLine()
+        local toast = context and (context.toast or context.statusMessage)
+        if toast and #toast > 0 then
+            term.setTextColor(isC and (t.accent or colors.yellow) or colors.white)
+            term.setCursorPos(1, h)
+            term.write((" " .. toast .. " "):sub(1, w))
         else
-            term.write("Drunken OS - Press [Q] or [Enter]")
+            term.setTextColor(bFg); term.setCursorPos(2, h)
+            term.write(w <= 30 and "Tap/Arrows | Q:Back" or "Drunken OS - [Enter] Select  [Q] Back")
         end
     end
-    
-    -- Reset to default body colors
-    term.setBackgroundColor(bgCol)
-    term.setTextColor(textCol)
+    term.setBackgroundColor(bg); term.setTextColor(fg)
 end
 
 ---

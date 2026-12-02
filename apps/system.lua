@@ -94,18 +94,147 @@ function system.updateAll(context)
         term.setCursorPos(2, y); term.setTextColor(context.theme.errorText or colors.red); term.write("Arcade Server offline.")
         term.setTextColor(context.theme.text)
     end
-    term.setCursorPos(2, y); term.setTextColor(context.theme.mutedText or colors.gray)
-    term.write("Note: System updates happen at boot.")
+    y = y + 2
+    term.setCursorPos(2, y); term.setTextColor(context.theme.mutedText or colors.lightGray)
+    term.write("OS updates run at boot.")
     term.setTextColor(context.theme.text)
-    
+
     sleep(2)
+end
+
+---
+-- Instant live theme selector (no reboot required).
+function system.selectTheme(context)
+    local ok_sound, Sound = pcall(require, "lib.sound")
+    if not ok_sound or type(Sound) ~= "table" then
+        Sound = { playClick = function() end }
+    end
+
+    local options = theme.presetOrder or { "Default", "Ocean", "Matrix", "Red Alert", "Midnight" }
+    local selected = 1
+    for i, name in ipairs(options) do
+        if name == theme.currentName then selected = i; break end
+    end
+
+    local function applyTheme(name)
+        theme.save(name)
+        if context then context.theme = theme end
+        if Sound and Sound.playClick then Sound.playClick() end
+    end
+
+    while true do
+        local w, h = term.getSize()
+        context.drawWindow("Themes")
+
+        term.setCursorPos(2, 3)
+        term.setTextColor(theme.mutedText or colors.lightGray)
+        term.write("Active: " .. (theme.currentName or "Default"))
+
+        local startY = 5
+        for i, name in ipairs(options) do
+            local preset = theme.presets[name] or {}
+            local rowY = startY + i - 1
+            -- 2-char color swatch
+            term.setCursorPos(2, rowY)
+            term.setBackgroundColor(preset.titleBg or colors.gray)
+            term.write(" ")
+            term.setBackgroundColor(preset.highlightBg or colors.cyan)
+            term.write(" ")
+
+            term.setCursorPos(5, rowY)
+            local mark = (name == theme.currentName) and "*" or " "
+            local label = mark .. " " .. name
+            if i == selected then
+                term.setBackgroundColor(theme.highlightBg or colors.cyan)
+                term.setTextColor(theme.highlightText or colors.black)
+            else
+                term.setBackgroundColor(theme.bg or colors.black)
+                term.setTextColor(theme.text or colors.white)
+            end
+            term.write(label .. string.rep(" ", math.max(0, w - 6 - #label)))
+            term.setBackgroundColor(theme.bg or colors.black)
+        end
+
+        term.setCursorPos(2, h - 1)
+        term.setTextColor(theme.mutedText or colors.lightGray)
+        term.write("[Enter/Tap] Apply [Q] Back")
+
+        local ev, p1, p2, p3 = os.pullEvent()
+        if ev == "key" then
+            if p1 == keys.up then
+                selected = (selected == 1) and #options or selected - 1
+                if Sound and Sound.playClick then Sound.playClick() end
+            elseif p1 == keys.down then
+                selected = (selected == #options) and 1 or selected + 1
+                if Sound and Sound.playClick then Sound.playClick() end
+            elseif p1 == keys.enter then
+                applyTheme(options[selected])
+            elseif p1 == keys.q or p1 == keys.tab or p1 == keys.x then
+                break
+            end
+        elseif ev == "mouse_scroll" then
+            if p1 < 0 then
+                selected = (selected == 1) and #options or selected - 1
+            else
+                selected = (selected == #options) and 1 or selected + 1
+            end
+            if Sound and Sound.playClick then Sound.playClick() end
+        elseif ev == "mouse_click" then
+            local _, cx, cy = p1, p2, p3
+            local clickedIdx = cy - startY + 1
+            if clickedIdx >= 1 and clickedIdx <= #options then
+                selected = clickedIdx
+                applyTheme(options[selected])
+            elseif (cy == h - 1 and cx > math.floor(w / 2)) or (cy == 1 and cx >= w - 3) then
+                break
+            end
+        end
+    end
+end
+
+---
+-- Displays device, account, network, and GPS diagnostics.
+function system.deviceInfo(context)
+    local p = getParent(context)
+    while true do
+        local w, h = term.getSize()
+        context.drawWindow("Device Info")
+        local netState = (rednet and rednet.isOpen and rednet.isOpen()) and "Online" or "Offline"
+        local gpsStr = "Unavailable"
+        if p.location and p.location.x then
+            gpsStr = string.format("%d, %d, %d", math.floor(p.location.x), math.floor(p.location.y or 0), math.floor(p.location.z or 0))
+        end
+        local rows = {
+            { "User",   tostring(p.username or "Guest") },
+            { "Nick",   tostring(p.nickname or "-") },
+            { "ID",     "#" .. tostring((os.getComputerID and os.getComputerID()) or 0) },
+            { "Theme",  tostring(theme.currentName or "Default") },
+            { "Net",    netState },
+            { "GPS",    gpsStr },
+            { "Screen", string.format("%dx%d", w, h) }
+        }
+        for i, r in ipairs(rows) do
+            if 3 + i > h - 2 then break end
+            term.setCursorPos(2, 3 + i - 1)
+            term.setTextColor(theme.prompt or colors.cyan)
+            term.write(string.format("%-7s ", r[1] .. ":"))
+            term.setTextColor(theme.text or colors.white)
+            term.write(r[2]:sub(1, math.max(1, w - 11)))
+        end
+        term.setCursorPos(2, h - 1)
+        term.setTextColor(theme.mutedText or colors.lightGray)
+        term.write("Tap or press key to back")
+
+        local ev = os.pullEvent()
+        if ev == "key" or ev == "mouse_click" then break end
+    end
 end
 
 ---
 -- Main routing logic for System utilities menu.
 -- @param context table: OS app context.
 function system.run(context)
-    local options = {"Change Nickname", "System Settings", "Check for Updates", "Back"}
+    local options = {"Themes", "Change Nickname", "Game Updates", "Device Info", "Back"}
     local selected = 1
     local ok_sound, Sound = pcall(require, "lib.sound")
     if not ok_sound or type(Sound) ~= "table" then
@@ -114,17 +243,14 @@ function system.run(context)
 
     local function executeOption(idx)
         if idx == 1 then
-            system.changeNickname(context)
+            system.selectTheme(context)
         elseif idx == 2 then
-            local ok, loader = pcall(require, "lib.app_loader")
-            if ok then
-                loader.run("settings", context)
-            else
-                context.showMessage("Error", "Could not load settings app.")
-            end
+            system.changeNickname(context)
         elseif idx == 3 then
             system.updateAll(context)
         elseif idx == 4 then
+            system.deviceInfo(context)
+        elseif idx == 5 then
             return false
         end
         return true
@@ -136,7 +262,7 @@ function system.run(context)
 
         local w, h = term.getSize()
         term.setCursorPos(2, h - 1)
-        term.setTextColor(context.theme and context.theme.mutedText or colors.gray)
+        term.setTextColor(context.theme and context.theme.mutedText or colors.lightGray)
         term.write("[Enter:Select] [Q:Back]")
 
         local event, p1, p2, p3 = os.pullEvent()

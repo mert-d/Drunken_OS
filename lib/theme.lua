@@ -29,12 +29,13 @@ local function safeColor(colorName, fallback)
 end
 
 local theme = {
-    _VERSION = 1.2,
+    _VERSION = 1.3,
+    currentName = "Default",
     bg = col("black"),
     text = col("white"),
-    mutedText = safeColor("gray", col("lightGray")),
+    mutedText = safeColor("lightGray", col("lightGray")),
     prompt = col("cyan"),
-    titleBg = col("blue"),
+    titleBg = safeColor("gray", col("black")),
     titleText = col("white"),
     highlightBg = col("cyan"),
     highlightText = col("black"),
@@ -92,27 +93,16 @@ theme.game = {
 local CONFIG_FILE = ".theme_config"
 
 -- Preset Palettes
+theme.presetOrder = { "Default", "Ocean", "Matrix", "Red Alert", "Midnight" }
+local function p(bg,tx,mu,pr,tb,tt,sb,st,hb,ht,wb)
+    return {bg=col(bg),text=col(tx),mutedText=col(mu),prompt=col(pr),titleBg=col(tb),titleText=col(tt),statusBarBg=col(sb),statusBarText=col(st),highlightBg=col(hb),highlightText=col(ht),windowBg=col(wb)}
+end
 theme.presets = {
-    ["Default"] = {
-        bg = col("black"), text = col("white"), prompt = col("cyan"),
-        titleBg = col("blue"), titleText = col("white"),
-        highlightBg = col("cyan"), highlightText = col("black")
-    },
-    ["Red Alert"] = {
-        bg = col("black"), text = col("red"), prompt = col("orange"),
-        titleBg = col("red"), titleText = col("white"),
-        highlightBg = col("orange"), highlightText = col("black")
-    },
-    ["Matrix"] = {
-        bg = col("black"), text = col("lime"), prompt = col("green"),
-        titleBg = col("green"), titleText = col("black"),
-        highlightBg = col("lime"), highlightText = col("black")
-    },
-    ["Midnight"] = {
-        bg = col("black"), text = col("lightGray"), prompt = col("gray"),
-        titleBg = col("gray"), titleText = col("black"),
-        highlightBg = col("white"), highlightText = col("black")
-    }
+    ["Default"]   = p("black","white","lightGray","cyan","gray","white","gray","white","cyan","black","gray"),
+    ["Ocean"]     = p("black","white","lightGray","lightBlue","blue","white","blue","white","cyan","black","gray"),
+    ["Matrix"]    = p("black","lime","green","lime","green","black","green","black","lime","black","gray"),
+    ["Red Alert"] = p("black","white","lightGray","orange","red","white","red","white","orange","black","gray"),
+    ["Midnight"]  = p("black","white","lightGray","lightBlue","black","lightBlue","black","lightGray","white","black","gray")
 }
 
 -- Keys that are safe to load from a config file (colors only)
@@ -124,38 +114,35 @@ local SAFE_THEME_KEYS = {
 }
 
 -- Methods
----
--- Loads user-saved theme overrides from the local configuration file.
 function theme.load()
     if fs and fs.exists and fs.exists(CONFIG_FILE) and textutils and textutils.unserialize then
         local f = fs.open(CONFIG_FILE, "r")
-        if not f then return end -- Guard: file exists but couldn't be opened
+        if not f then return end
         local content = f.readAll()
         f.close()
         local data = textutils.unserialize(content)
-        if data then
+        if type(data) == "table" then
             for k,v in pairs(data) do
                 if SAFE_THEME_KEYS[k] then theme[k] = v end
+            end
+            if type(data._name) == "string" then
+                theme.currentName = data._name
             end
         end
     end
 end
 
----
--- Saves a specific theme preset to the configuration file, and applies it to memory.
--- @param presetName string: The name of the preset to apply.
--- @return boolean: True if the preset was successfully saved and applied, false otherwise.
 function theme.save(presetName)
     local preset = theme.presets[presetName]
     if preset then
-        -- Apply to current memory
         for k,v in pairs(preset) do theme[k] = v end
-        
-        -- Save to disk
+        theme.currentName = presetName
         if fs and fs.open and textutils and textutils.serialize then
             local f = fs.open(CONFIG_FILE, "w")
             if f then
-                f.write(textutils.serialize(preset))
+                local out = { _name = presetName }
+                for k,v in pairs(preset) do out[k] = v end
+                f.write(textutils.serialize(out))
                 f.close()
             end
         end

@@ -295,23 +295,31 @@ end
 -- Quick Task Switcher UI
 --==============================================================================
 
+local HIDDEN_LAUNCHER_APPS = {
+    settings = true, merchant = true, flight_control = true,
+    vending_turtle = true, autotune = true, blackbox = true,
+    engineering_deck = true, tactical_table = true, storage_bridge = true
+}
+
 local function showAppLauncher()
     if not (fs and fs.exists and fs.exists("apps") and fs.isDir and fs.isDir("apps")) then return false end
     local appList = {}
     for _, f in ipairs(fs.list("apps")) do
         if not fs.isDir("apps/" .. f) and f:match("%.lua$") and not f:find("turtle") then
             local appName = f:gsub("%.lua$", "")
-            local label = appName:gsub("(%a)([%w_']*)", function(first, rest)
-                return first:upper() .. rest:lower():gsub("_", " ")
-            end)
-            table.insert(appList, { name = appName, label = label })
+            if not HIDDEN_LAUNCHER_APPS[appName:lower()] then
+                local label = appName:gsub("(%a)([%w_']*)", function(first, rest)
+                    return first:upper() .. rest:lower():gsub("_", " ")
+                end)
+                table.insert(appList, { name = appName, label = label })
+            end
         end
     end
     table.sort(appList, function(a, b) return a.label < b.label end)
     if #appList == 0 then return false end
 
     local w, h = rootTerm.getSize()
-    local boxW = math.min(30, w - 2)
+    local boxW = math.min(28, w - 2)
     local boxH = math.min(#appList + 4, h - 2)
     local startX = math.floor((w - boxW) / 2) + 1
     local startY = math.floor((h - boxH) / 2) + 1
@@ -325,7 +333,7 @@ local function showAppLauncher()
 
     local sel = 1
     local scroll = 0
-    local maxVisible = boxH - 3
+    local maxVisible = math.max(1, boxH - 3)
 
     while true do
         lWin.setBackgroundColor(colors.black)
@@ -334,7 +342,10 @@ local function showAppLauncher()
 
         lWin.setCursorPos(2, 1)
         lWin.setTextColor(colors.yellow)
-        lWin.write("Launch Application")
+        lWin.write("Launch App")
+        lWin.setCursorPos(boxW - 3, 1)
+        lWin.setTextColor(colors.red)
+        lWin.write("[X]")
 
         if sel < 1 then sel = 1 end
         if sel > #appList then sel = #appList end
@@ -348,21 +359,21 @@ local function showAppLauncher()
             if item then
                 lWin.setCursorPos(2, 1 + i)
                 if idx == sel then
-                    lWin.setBackgroundColor(colors.blue)
-                    lWin.setTextColor(colors.white)
-                    local txt = " " .. item.label
-                    lWin.write(txt .. string.rep(" ", boxW - #txt - 2))
+                    lWin.setBackgroundColor(colors.cyan)
+                    lWin.setTextColor(colors.black)
+                    local txt = " " .. item.label:sub(1, boxW - 4)
+                    lWin.write(txt .. string.rep(" ", math.max(0, boxW - #txt - 2)))
                     lWin.setBackgroundColor(colors.black)
                 else
                     lWin.setTextColor(colors.lightGray)
-                    lWin.write(" " .. item.label)
+                    lWin.write(" " .. item.label:sub(1, boxW - 4))
                 end
             end
         end
 
         lWin.setCursorPos(2, boxH)
-        lWin.setTextColor(colors.gray)
-        lWin.write("[Enter] Run | [Q] Cancel")
+        lWin.setTextColor(colors.lightGray)
+        lWin.write("[Enter] Run  [Q] Close")
 
         local ev, p1, p2, p3 = os.pullEvent()
         if ev == "key" then
@@ -383,10 +394,20 @@ local function showAppLauncher()
             elseif p1 == safeKeys.q then
                 break
             end
+        elseif ev == "mouse_scroll" then
+            if p1 < 0 then
+                sel = (sel == 1) and #appList or sel - 1
+            else
+                sel = (sel == #appList) and 1 or sel + 1
+            end
         elseif ev == "mouse_click" then
+            local clickX = p2 - startX + 1
             local clickY = p3 - startY + 1
+            if clickY == 1 and clickX >= boxW - 3 then
+                break
+            end
             local clickedIdx = scroll + clickY - 1
-            if clickedIdx >= 1 and clickedIdx <= #appList then
+            if clickedIdx >= 1 and clickedIdx <= #appList and clickY >= 2 and clickY <= 1 + maxVisible then
                 sel = clickedIdx
                 local chosen = appList[sel]
                 if lWin ~= rootTerm then lWin.setVisible(false) end
@@ -410,7 +431,7 @@ end
 local function showTaskSwitcher()
     local w, h = rootTerm.getSize()
     local boxW = math.min(32, w - 2)
-    local boxH = math.min(#tasks + 5, h - 2)
+    local boxH = math.min(math.max(6, #tasks + 4), h - 2)
     local startX = math.floor((w - boxW) / 2) + 1
     local startY = math.floor((h - boxH) / 2) + 1
 
@@ -421,7 +442,9 @@ local function showTaskSwitcher()
         switcherWin = rootTerm
     end
 
-    local sel = activeIndex
+    local sel = math.min(activeIndex, #tasks)
+    if sel < 1 then sel = 1 end
+
     while true do
         switcherWin.setBackgroundColor(colors.gray)
         switcherWin.setTextColor(colors.white)
@@ -430,28 +453,45 @@ local function showTaskSwitcher()
         -- Title bar
         switcherWin.setCursorPos(2, 1)
         switcherWin.setTextColor(colors.yellow)
-        switcherWin.write("Drunken Task Switcher")
+        switcherWin.write("Tasks (" .. #tasks .. ")")
+        switcherWin.setCursorPos(boxW - 3, 1)
+        switcherWin.setTextColor(colors.red)
+        switcherWin.write("[X]")
 
         -- Task List
-        for i, t in ipairs(tasks) do
-            local y = 2 + i
+        local maxRows = math.max(1, boxH - 3)
+        for i = 1, math.min(#tasks, maxRows) do
+            local t = tasks[i]
+            local y = 1 + i
+            local maxName = boxW - 9
+            local label = string.format("%s%d.%s", (i == sel and ">" or " "), i, t.name:sub(1, maxName))
             switcherWin.setCursorPos(2, y)
             if i == sel then
                 switcherWin.setBackgroundColor(colors.cyan)
                 switcherWin.setTextColor(colors.black)
-                local label = string.format(" > %d. %s", i, t.name:sub(1, boxW - 8))
-                switcherWin.write(label .. string.rep(" ", boxW - #label - 2))
-                switcherWin.setBackgroundColor(colors.gray)
+                switcherWin.write(label .. string.rep(" ", math.max(0, boxW - #label - 4)))
             else
+                switcherWin.setBackgroundColor(colors.gray)
                 switcherWin.setTextColor(colors.white)
-                switcherWin.write(string.format("   %d. %s", i, t.name:sub(1, boxW - 8)))
+                switcherWin.write(label)
             end
+            if not t.isSystem then
+                switcherWin.setCursorPos(boxW - 2, y)
+                switcherWin.setBackgroundColor(colors.gray)
+                switcherWin.setTextColor(colors.red)
+                switcherWin.write("[x]")
+            end
+            switcherWin.setBackgroundColor(colors.gray)
         end
 
         -- Footer
         switcherWin.setCursorPos(2, boxH)
-        switcherWin.setTextColor(colors.lightGray)
-        switcherWin.write("[Enter] Go | [N] New | [X] Kill")
+        switcherWin.setTextColor(colors.white)
+        if boxW <= 26 then
+            switcherWin.write("[New] [Kill] [Close]")
+        else
+            switcherWin.write("[Enter]Go [N]New [X]Kill")
+        end
 
         local ev, p1, p2, p3 = os.pullEvent()
         if ev == "key" then
@@ -468,23 +508,53 @@ local function showTaskSwitcher()
                 if showAppLauncher() then return end
                 if switcherWin ~= rootTerm then switcherWin.setVisible(true) end
             elseif p1 == safeKeys.x or p1 == safeKeys.delete then
-                if not tasks[sel].isSystem then
+                if tasks[sel] and not tasks[sel].isSystem then
                     TaskManager.closeTask(sel)
                     if #tasks == 0 or sel > #tasks then sel = math.max(1, #tasks) end
                 end
             elseif p1 == safeKeys.q or p1 == safeKeys.f1 or p1 == safeKeys.leftCtrl or p1 == safeKeys.rightCtrl then
                 break
             end
+        elseif ev == "mouse_scroll" then
+            if p1 < 0 then
+                sel = (sel == 1) and #tasks or sel - 1
+            else
+                sel = (sel == #tasks) and 1 or sel + 1
+            end
         elseif ev == "mouse_click" then
+            local clickX = p2 - startX + 1
             local clickY = p3 - startY + 1
-            local clickedIdx = clickY - 2
-            if clickedIdx >= 1 and clickedIdx <= #tasks then
-                sel = clickedIdx
-                if switcherWin ~= rootTerm then switcherWin.setVisible(false) end
-                TaskManager.switchTask(sel)
-                return
-            elseif clickY == boxH then
+            if clickY == 1 and clickX >= boxW - 3 then
                 break
+            end
+            local clickedIdx = clickY - 1
+            if clickedIdx >= 1 and clickedIdx <= #tasks and clickY >= 2 and clickY < boxH then
+                if not tasks[clickedIdx].isSystem and clickX >= boxW - 3 then
+                    TaskManager.closeTask(clickedIdx)
+                    if #tasks == 0 or sel > #tasks then sel = math.max(1, #tasks) end
+                else
+                    sel = clickedIdx
+                    if switcherWin ~= rootTerm then switcherWin.setVisible(false) end
+                    TaskManager.switchTask(sel)
+                    return
+                end
+            elseif clickY == boxH then
+                if boxW <= 26 then
+                    if clickX <= 6 then
+                        if switcherWin ~= rootTerm then switcherWin.setVisible(false) end
+                        if showAppLauncher() then return end
+                        if switcherWin ~= rootTerm then switcherWin.setVisible(true) end
+                    elseif clickX <= 13 then
+                        if tasks[sel] and not tasks[sel].isSystem then
+                            TaskManager.closeTask(sel)
+                            if #tasks == 0 or sel > #tasks then sel = math.max(1, #tasks) end
+                        end
+                    else
+                        break
+                    end
+                else
+                    break
+                end
             end
         end
     end
@@ -499,6 +569,8 @@ local function showTaskSwitcher()
         if activeTask.win.restoreCursor then activeTask.win.restoreCursor() end
     end
 end
+
+TaskManager.openSwitcher = showTaskSwitcher
 
 --==============================================================================
 -- Main Event Supervisor & Dispatcher

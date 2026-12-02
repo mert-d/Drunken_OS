@@ -1,5 +1,5 @@
 --[[
-    Drunken OS - Mobile Client (v16.9 - Multi-Tasking Edition)
+    Drunken OS - Mobile Client (v17.0 - Modern Mobile UI)
     by MuhendizBey
 ]]
 
@@ -28,7 +28,7 @@ end
 -- Configuration & State
 --==============================================================================
 
-local currentVersion = 16.9
+local currentVersion = 17.0
 local programName = "Drunken_OS_Client" -- Correct program name for updates
 local SESSION_FILE = ".session"
 local REQUIRED_LIBS = {
@@ -47,7 +47,7 @@ local REQUIRED_LIBS = {
 }
 
 local REQUIRED_APPS = {
-    "mail", "bank", "files", "chat", "arcade", "system", "merchant", "calc", "notes", "remote", "radar"
+    "mail", "bank", "files", "chat", "arcade", "system", "drunken_bites", "calc", "notes", "store"
 }
 
 --==============================================================================
@@ -93,9 +93,13 @@ end
 -- This creates a consistent look and feel across all applications.
 -- @param title The text to display in the top title bar.
 local function drawWindow(title)
-    -- Route through lib/utils.lua
-    -- utils and theme are loaded at top-level or main()
-    local ctx = { theme = theme }
+    local ctx = context
+    if not ctx or not ctx.theme then
+        ctx = { theme = theme, parent = state }
+    else
+        ctx.theme = theme
+        ctx.parent = state
+    end
     utils.drawWindow(title, ctx)
 end
 
@@ -413,35 +417,65 @@ local currentApp = nil
 local running = true
 local favorites = {} -- Loaded from disk
 
--- Clean ASCII icons for mobile interface (CraftOS compatible, no unicode '?' artifacts)
-local APP_ICONS = {
-    mail = "[@]",
-    bank = "[$]",
-    chat = "[#]",
-    arcade = "[>]",
-    files = "[~]",
-    calc = "[%]",
-    notes = "[=]",
-    remote = "[^]",
-    radar = "[o]",
-    flight_control = "[A]",
-    drunken_bites = "[*]",
-    store = "[S]",
-    system = "[*]"
+local TABS = {
+    { id = "home",   label = "Home",   title = "Favorites" },
+    { id = "social", label = "Social", title = "Social & Pay" },
+    { id = "tools",  label = "Tools",  title = "Tools & Games" },
+    { id = "sys",    label = "Sys",    title = "System & Store" }
+}
+
+local DEFAULT_HOME_APPS = { "mail", "chat", "bank", "arcade", "drunken_bites", "files" }
+
+local HIDDEN_APPS = {
+    settings = true,
+    merchant = true,
+    flight_control = true,
+    vending_turtle = true,
+    autotune = true,
+    blackbox = true,
+    engineering_deck = true,
+    tactical_table = true,
+    storage_bridge = true
+}
+
+local APP_META = {
+    mail          = { name = "Mail",   glyph = " @ ", color = colors.lightBlue, fg = colors.black, cat = "social" },
+    chat          = { name = "Chat",   glyph = " # ", color = colors.cyan,      fg = colors.black, cat = "social" },
+    bank          = { name = "Bank",   glyph = " $ ", color = colors.lime,      fg = colors.black, cat = "social" },
+    drunken_bites = { name = "Bites",  glyph = " * ", color = colors.orange,    fg = colors.black, cat = "social" },
+    arcade        = { name = "Arcade", glyph = " > ", color = colors.purple,    fg = colors.white, cat = "tools"  },
+    files         = { name = "Files",  glyph = " = ", color = colors.yellow,    fg = colors.black, cat = "tools"  },
+    calc          = { name = "Calc",   glyph = " + ", color = colors.lightGray, fg = colors.black, cat = "tools"  },
+    notes         = { name = "Notes",  glyph = " ~ ", color = colors.brown,     fg = colors.white, cat = "tools"  },
+    remote        = { name = "Remote", glyph = " ^ ", color = colors.red,       fg = colors.white, cat = "tools"  },
+    radar         = { name = "Radar",  glyph = " o ", color = colors.green,     fg = colors.white, cat = "tools"  },
+    developer     = { name = "Dev",    glyph = "</>", color = colors.magenta,   fg = colors.white, cat = "tools"  },
+    store         = { name = "Store",  glyph = " S ", color = colors.blue,      fg = colors.white, cat = "sys"    },
+    system        = { name = "System", glyph = "[*]", color = colors.gray,      fg = colors.white, cat = "sys"    },
+    doctor        = { name = "Doctor", glyph = " ! ", color = colors.pink,      fg = colors.black, cat = "sys"    }
 }
 
 -- Load/Save Favorites
 local function loadFavorites()
+    favorites = {}
     if fs.exists(".favorites") then
         local f = fs.open(".favorites", "r")
-        favorites = textutils.unserialize(f.readAll()) or {}
-        f.close()
+        local data = f and textutils.unserialize(f.readAll())
+        if f then f.close() end
+        if type(data) == "table" then
+            for k, v in pairs(data) do
+                if v then favorites[tostring(k):lower()] = true end
+            end
+        end
     end
 end
+
 local function saveFavorites()
     local f = fs.open(".favorites", "w")
-    f.write(textutils.serialize(favorites))
-    f.close()
+    if f then
+        f.write(textutils.serialize(favorites))
+        f.close()
+    end
 end
 
 -- Global Notification Toast Dispatcher (Routes to lib/task_manager)
@@ -451,8 +485,23 @@ local function notify(title, message, color, duration, targetApp)
     end
 end
 
+local function hasAnyFavorites()
+    for _, v in pairs(favorites) do
+        if v then return true end
+    end
+    return false
+end
+
 local function toggleFavorite(appName)
     local key = tostring(appName):lower()
+    -- Seed defaults before first custom edit so pinning adds instead of wiping defaults
+    if not fs.exists(".favorites") and not hasAnyFavorites() then
+        for _, d in ipairs(DEFAULT_HOME_APPS) do
+            if fs.exists("apps/" .. d .. ".lua") then
+                favorites[d] = true
+            end
+        end
+    end
     if favorites[key] then
         favorites[key] = nil
     else
@@ -461,264 +510,466 @@ local function toggleFavorite(appName)
     saveFavorites()
 end
 
+local function buildAppEntry(key, path)
+    local meta = APP_META[key]
+    local display
+    if meta and meta.name then
+        display = meta.name
+    else
+        display = key:gsub("(%a)([%w_']*)", function(first, rest)
+            return first:upper() .. rest:lower():gsub("_", " ")
+        end)
+        if #display > 7 then display = display:sub(1, 7) end
+    end
+    return {
+        appName = key,
+        path = path,
+        name = display,
+        glyph = (meta and meta.glyph) or " * ",
+        color = (meta and meta.color) or colors.cyan,
+        fg = (meta and meta.fg) or colors.black,
+        cat = (meta and meta.cat) or "tools"
+    }
+end
+
+local function getTabApps(tabId)
+    local installed = {}
+    local installedMap = {}
+    if fs.exists("apps") and fs.isDir("apps") then
+        local files = fs.list("apps")
+        table.sort(files)
+        for _, file in ipairs(files) do
+            if not fs.isDir("apps/" .. file) and file:match("%.lua$") then
+                local rawName = file:gsub("%.lua$", "")
+                local key = rawName:lower()
+                if not key:find("turtle") and not HIDDEN_APPS[key] then
+                    local entry = buildAppEntry(key, "apps/" .. file)
+                    table.insert(installed, entry)
+                    installedMap[key] = entry
+                end
+            end
+        end
+    end
+
+    local result = {}
+    if tabId == "home" then
+        if fs.exists(".favorites") or hasAnyFavorites() then
+            for _, entry in ipairs(installed) do
+                if favorites[entry.appName] then
+                    table.insert(result, entry)
+                end
+            end
+        else
+            for _, d in ipairs(DEFAULT_HOME_APPS) do
+                if installedMap[d] then
+                    table.insert(result, installedMap[d])
+                end
+            end
+        end
+    else
+        for _, entry in ipairs(installed) do
+            if entry.cat == tabId then
+                table.insert(result, entry)
+            end
+        end
+    end
+    return result
+end
+
+local function showPowerModal()
+    local w, h = term.getSize()
+    local boxW = math.min(22, w - 2)
+    local boxH = 8
+    local startX = math.floor((w - boxW) / 2) + 1
+    local startY = math.floor((h - boxH) / 2) + 1
+    local opts = { "Logout", "Reboot", "Shutdown", "Cancel" }
+    local sel = 1
+
+    while true do
+        for row = 0, boxH - 1 do
+            term.setCursorPos(startX, startY + row)
+            term.setBackgroundColor(theme.windowBg or colors.gray)
+            term.write(string.rep(" ", boxW))
+        end
+        term.setCursorPos(startX + 1, startY + 1)
+        term.setTextColor(theme.accent or colors.yellow)
+        term.write("Power Options")
+
+        for i, opt in ipairs(opts) do
+            term.setCursorPos(startX + 1, startY + 2 + i)
+            if i == sel then
+                term.setBackgroundColor(theme.highlightBg or colors.cyan)
+                term.setTextColor(theme.highlightText or colors.black)
+            else
+                term.setBackgroundColor(theme.windowBg or colors.gray)
+                term.setTextColor(theme.text or colors.white)
+            end
+            local line = " " .. opt .. string.rep(" ", math.max(0, boxW - #opt - 3))
+            term.write(line)
+        end
+        term.setBackgroundColor(theme.bg or colors.black)
+
+        local ev, p1, p2, p3 = os.pullEvent()
+        if ev == "key" then
+            if p1 == keys.up then sel = (sel == 1) and #opts or sel - 1
+            elseif p1 == keys.down then sel = (sel == #opts) and 1 or sel + 1
+            elseif p1 == keys.q or p1 == keys.tab then return "cancel"
+            elseif p1 == keys.enter then return opts[sel]:lower()
+            end
+        elseif ev == "mouse_scroll" then
+            if p1 < 0 then sel = (sel == 1) and #opts or sel - 1
+            else sel = (sel == #opts) and 1 or sel + 1 end
+        elseif ev == "mouse_click" then
+            local cy = p3 - startY - 2
+            if p2 >= startX and p2 <= startX + boxW - 1 and cy >= 1 and cy <= #opts then
+                return opts[cy]:lower()
+            elseif p2 < startX or p2 > startX + boxW - 1 or p3 < startY or p3 > startY + boxH - 1 then
+                return "cancel"
+            end
+        end
+    end
+end
+
 ---
--- Core OS shell navigation loop. Replaces standard terminal UI.
--- Responsible for rendering favorites, app directories, and handling generic OS navigation keys.
+-- Core OS shell navigation loop.
+-- Renders tabbed colored app grid (3x2 Pocket / 4x2 Desktop) and bottom action dock.
 local function mainMenu()
     loadFavorites()
-    
+
+    local activeTab = 1
+    local page = 1
+    local selected = 1
+    local pinMode = false
+
+    local function launchApp(app)
+        if not app then return false end
+        context.hideFooter = false
+        local existingIndex = nil
+        for i, t in ipairs(taskManager.getTasks()) do
+            if t.appName == app.appName then
+                existingIndex = i
+                break
+            end
+        end
+        if existingIndex then
+            taskManager.switchTask(existingIndex)
+        else
+            local newTask = taskManager.createTask(app.name, function(ctx)
+                state.appLoader.run(app.appName, ctx)
+            end, context)
+            newTask.appName = app.appName
+        end
+        os.pullEvent("task_resume")
+        return true
+    end
+
     while true do
-        context.drawWindow("Drunken OS v" .. currentVersion)
-        
-        -- Build Menu Options
-        local hasFavs = false
-        for appName, _ in pairs(favorites) do
-            hasFavs = true
-            break
-        end
-        
-        -- Construct list: { label="Display", action=func, isApp=true, path=... }
-        local mainOptions = {}
-        
-        -- A. User-Pinned Favorites
-        if fs.exists("apps") and fs.isDir("apps") then
-            for _, path in ipairs(fs.list("apps")) do
-                if not fs.isDir("apps/"..path) and path:match("%.lua$") then
-                    local name = path:gsub("%.lua$", "")
-                    local key = name:lower()
-                    if favorites[key] or favorites[name] then
-                        local display = name:gsub("(%a)([%w_']*)", function(first, rest)
-                            return first:upper() .. rest:lower():gsub("_", " ")
-                        end)
-                        local icon = APP_ICONS[key] or "[*]"
-                        local badge = ""
-                        if key == "mail" and state.unreadCount and state.unreadCount > 0 then
-                            badge = " (" .. state.unreadCount .. ")"
-                        end
-                        table.insert(mainOptions, { label = icon .. " " .. display .. badge, path = "apps/"..path, isApp = true, appName = key }) 
-                    end
-                end
-            end
-        end
-        
-        -- B. Default shortcuts if no user favorites pinned yet: 5 essential mobile apps
-        if not hasFavs then
-            local defaults = { "mail", "bank", "chat", "arcade", "files" }
-            for _, d in ipairs(defaults) do
-                local p = "apps/" .. d .. ".lua"
-                if fs.exists(p) then
-                    local display = d:gsub("(%a)([%w_']*)", function(first, rest)
-                        return first:upper() .. rest:lower():gsub("_", " ")
-                    end)
-                    local icon = APP_ICONS[d] or "[*]"
-                    local badge = ""
-                    if d == "mail" and state.unreadCount and state.unreadCount > 0 then
-                        badge = " (" .. state.unreadCount .. ")"
-                    end
-                    table.insert(mainOptions, { label = icon .. " " .. display .. badge, path = p, isApp = true, appName = d })
-                end
-            end
-        end
-        
-        -- C. Core System Options
-        table.insert(mainOptions, { label = "[+] All Apps", isFolder = true })
-        table.insert(mainOptions, { label = "[S] App Store", path = "apps/store.lua", isApp = true, appName = "store" })
-        table.insert(mainOptions, { label = "[*] System", path = "apps/system.lua", isApp = true, appName = "system" })
-        table.insert(mainOptions, { label = "[X] Shutdown", action = os.shutdown })
-        table.insert(mainOptions, { label = "[R] Reboot", action = os.reboot })
+        local w, h = term.getSize()
+        local isPocket = (w <= 30)
+        local cols = isPocket and 3 or 4
+        local rows = 2
+        local perPage = cols * rows
+        local cardW = isPocket and 7 or 9
+        local gapX = isPocket and 1 or 2
+        local gridTotalW = cols * cardW + (cols - 1) * gapX
+        local gridStartX = math.max(2, math.floor((w - gridTotalW) / 2) + 1)
+        local gridStartY = isPocket and 5 or 5
+        local rowPitch = isPocket and 6 or 6
 
-        local selected = 1
-        local scrollOffset = 0
-        local inFolder = false
-        local cachedAllApps = nil
-        
-        local function executeChoice(choice)
-            if not choice then return true end
-            if choice.action == "back" then
-                inFolder = false
-                selected = 1
-                scrollOffset = 0
-                return true
-            elseif choice.isFolder then
-                inFolder = choice.label:gsub("%[%+%] ", "")
-                selected = 1
-                scrollOffset = 0
-                return true
-            elseif choice.isApp then
-                local appName = choice.appName or choice.path:match("apps/(.+)%.lua$")
-                if appName then
-                    local appTitle = choice.label or appName
-                    appTitle = appTitle:gsub("^%[.-%]%s*", ""):gsub("%s*%(%d+%)%s*$", "")
+        local tab = TABS[activeTab]
+        local tabApps = getTabApps(tab.id)
+        local totalPages = math.max(1, math.ceil(#tabApps / perPage))
+        if page > totalPages then page = totalPages end
+        if page < 1 then page = 1 end
 
-                    -- Check if app is already running
-                    local existingIndex = nil
-                    for i, t in ipairs(taskManager.getTasks()) do
-                        if t.appName == appName then
-                            existingIndex = i
-                            break
-                        end
-                    end
-                    if existingIndex then
-                        taskManager.switchTask(existingIndex)
+        local startIdx = (page - 1) * perPage + 1
+        local endIdx = math.min(#tabApps, startIdx + perPage - 1)
+        local pageCount = math.max(0, endIdx - startIdx + 1)
+        if selected > pageCount then selected = math.max(1, pageCount) end
+        if selected < 1 then selected = 1 end
+
+        -- Draw Window Top Bar without default footer (custom dock on row h)
+        context.hideFooter = true
+        context.drawWindow("Drunken OS")
+        context.hideFooter = false
+
+        -- Row 2: Category Tab Bar
+        term.setCursorPos(1, 2)
+        term.setBackgroundColor(theme.windowBg or colors.gray)
+        term.clearLine()
+        local tabHits = {}
+        local tx = 2
+        for i, tInfo in ipairs(TABS) do
+            local txt = " " .. tInfo.label .. " "
+            if i == activeTab then
+                term.setBackgroundColor(theme.highlightBg or colors.cyan)
+                term.setTextColor(theme.highlightText or colors.black)
+            else
+                term.setBackgroundColor(theme.windowBg or colors.gray)
+                term.setTextColor(theme.text or colors.white)
+            end
+            term.setCursorPos(tx, 2)
+            term.write(txt)
+            tabHits[i] = { x1 = tx, x2 = tx + #txt - 1 }
+            tx = tx + #txt + (isPocket and 0 or 1)
+        end
+
+        -- Row 3: Subheader / Greeting / Pager
+        term.setBackgroundColor(theme.bg or colors.black)
+        term.setCursorPos(2, 3)
+        if pinMode then
+            term.setTextColor(theme.accent or colors.yellow)
+            term.write("PIN MODE: Tap app")
+        elseif tab.id == "home" then
+            term.setTextColor(theme.mutedText or colors.lightGray)
+            local uname = state.nickname or state.username or "User"
+            local greet = "Hi, " .. uname
+            if #greet > w - 10 then greet = greet:sub(1, w - 10) end
+            term.write(greet)
+        else
+            term.setTextColor(theme.mutedText or colors.lightGray)
+            term.write(tab.title .. " (" .. #tabApps .. ")")
+        end
+
+        local prevHit, nextHit = nil, nil
+        if totalPages > 1 then
+            local pager = "< " .. page .. "/" .. totalPages .. " >"
+            local px = w - #pager
+            term.setCursorPos(px, 3)
+            term.setTextColor(theme.prompt or colors.cyan)
+            term.write(pager)
+            prevHit = { x1 = px, x2 = px + 1, y = 3 }
+            nextHit = { x1 = px + #pager - 2, x2 = px + #pager - 1, y = 3 }
+        end
+
+        -- Grid Cards
+        local cardHits = {}
+        if pageCount == 0 then
+            term.setTextColor(theme.mutedText or colors.lightGray)
+            local msg1 = (tab.id == "home") and "No pinned apps" or "No apps installed"
+            local msg2 = (tab.id == "home") and "Use [Pin] in Social/Tools" or "Check App Store"
+            term.setCursorPos(math.floor((w - #msg1) / 2) + 1, 9)
+            term.write(msg1)
+            term.setCursorPos(math.floor((w - #msg2) / 2) + 1, 11)
+            term.write(msg2)
+        else
+            for slot = 1, pageCount do
+                local app = tabApps[startIdx + slot - 1]
+                local cIdx = (slot - 1) % cols
+                local rIdx = math.floor((slot - 1) / cols)
+                local cx = gridStartX + cIdx * (cardW + gapX)
+                local cy = gridStartY + rIdx * rowPitch
+                local tileW = 5
+                local tileX = cx + math.floor((cardW - tileW) / 2)
+                local isSel = (slot == selected)
+
+                -- 5x3 Icon Tile
+                for dy = 0, 2 do
+                    term.setCursorPos(tileX, cy + dy)
+                    term.setBackgroundColor(app.color)
+                    term.setTextColor(app.fg)
+                    if dy == 1 then
+                        local padL = math.floor((tileW - #app.glyph) / 2)
+                        local padR = tileW - padL - #app.glyph
+                        term.write(string.rep(" ", padL) .. app.glyph .. string.rep(" ", padR))
                     else
-                        local newTask = taskManager.createTask(appTitle, function(ctx)
-                            state.appLoader.run(appName, ctx)
-                        end, context)
-                        newTask.appName = appName
+                        term.write(string.rep(" ", tileW))
                     end
-                    os.pullEvent("task_resume")
-                else
-                    context.showMessage("Error", "Invalid app path: " .. choice.path)
                 end
-                return false -- break inner loop to reload on return
-            elseif choice.action then
-                choice.action()
-                return true
+
+                -- Mail unread badge or Pin indicator on top-right corner of tile
+                if app.appName == "mail" and state.unreadCount and state.unreadCount > 0 then
+                    local b = tostring(math.min(9, state.unreadCount))
+                    term.setCursorPos(tileX + tileW - 1, cy)
+                    term.setBackgroundColor(colors.red)
+                    term.setTextColor(colors.white)
+                    term.write(b)
+                elseif (pinMode or tab.id ~= "home") and favorites[app.appName] then
+                    term.setCursorPos(tileX + tileW - 1, cy)
+                    term.setBackgroundColor(app.color)
+                    term.setTextColor(colors.yellow)
+                    term.write("*")
+                end
+
+                -- Label Row
+                local lbl = app.name:sub(1, cardW)
+                local lx = cx + math.floor((cardW - #lbl) / 2)
+                term.setCursorPos(cx, cy + 3)
+                term.setBackgroundColor(theme.bg or colors.black)
+                term.write(string.rep(" ", cardW))
+                term.setCursorPos(lx, cy + 3)
+                if isSel then
+                    term.setBackgroundColor(theme.highlightBg or colors.cyan)
+                    term.setTextColor(theme.highlightText or colors.black)
+                else
+                    term.setBackgroundColor(theme.bg or colors.black)
+                    term.setTextColor(theme.text or colors.white)
+                end
+                term.write(lbl)
+                term.setBackgroundColor(theme.bg or colors.black)
+
+                cardHits[slot] = { x1 = cx, x2 = cx + cardW - 1, y1 = cy, y2 = cy + 3, app = app }
             end
-            return true
         end
 
-        -- Navigation Loop
-        while true do
-            local w, h = term.getSize()
-            context.drawWindow("Drunken OS v" .. currentVersion)
-            
-            local currentList = mainOptions
-            local viewingFolder = nil
-            
-            if inFolder == "All Apps" then
-                viewingFolder = "All Apps"
-                if not cachedAllApps then
-                    cachedAllApps = {}
-                    -- Populate All Apps
-                    if fs.exists("apps") and fs.isDir("apps") then
-                        local appList = fs.list("apps")
-                        table.sort(appList)
-                        for _, path in ipairs(appList) do
-                            if not fs.isDir("apps/"..path) and path:match("%.lua$") then
-                                local name = path:gsub("%.lua$", "")
-                                local label = name:gsub("(%a)([%w_']*)", function(first, rest)
-                                    return first:upper() .. rest:lower():gsub("_", " ")
-                                end)
-                                -- Exclude daemon turtle scripts from GUI client
-                                if not name:find("turtle") then
-                                    local icon = APP_ICONS[name:lower()] or "[*]"
-                                    table.insert(cachedAllApps, { label = icon .. " " .. label, path = "apps/"..path, isApp = true, appName = name:lower() })
-                                end
-                            end
-                        end
-                    end
-                    table.insert(cachedAllApps, { label = "[<] Back", action = "back" })
-                end
-                currentList = cachedAllApps
-            end
-            
-            -- Draw Menu
-            local startY = 3
-            if viewingFolder then 
-                term.setCursorPos(2, startY)
-                term.setTextColor(colors.yellow)
-                term.write("Folder: " .. viewingFolder) 
-                startY = startY + 1
-            end
-            
-            local maxVisible = h - startY - 1
-            if maxVisible < 1 then maxVisible = 1 end
+        -- Bottom Interactive Dock (Row h)
+        local taskCount = #taskManager.getTasks()
+        local tasksLbl = (taskCount > 1) and ("[Tasks:" .. taskCount .. "]") or "[Tasks]"
+        local pinLbl = "[Pin]"
+        local pwrLbl = "[Power]"
 
-            -- Keep selected within bounds
-            if selected < 1 then selected = 1 end
-            if selected > #currentList then selected = #currentList end
+        term.setCursorPos(1, h)
+        term.setBackgroundColor(theme.statusBarBg or theme.titleBg or colors.gray)
+        term.clearLine()
 
-            -- Adjust scrollOffset so selected is always visible
-            if selected <= scrollOffset then
-                scrollOffset = selected - 1
-            elseif selected > scrollOffset + maxVisible then
-                scrollOffset = selected - maxVisible
-            end
-            if scrollOffset < 0 then scrollOffset = 0 end
-            if scrollOffset > math.max(0, #currentList - maxVisible) then
-                scrollOffset = math.max(0, #currentList - maxVisible)
-            end
+        local tasksX = 2
+        local pwrX = w - #pwrLbl
+        local pinX = math.floor((tasksX + #tasksLbl + pwrX) / 2 - #pinLbl / 2)
 
-            -- Scroll indicator at top
-            if scrollOffset > 0 then
-                term.setCursorPos(w - 2, startY - 1)
-                term.setTextColor(colors.yellow)
-                term.write("^")
-            end
+        term.setCursorPos(tasksX, h)
+        term.setTextColor(theme.statusBarText or colors.white)
+        term.write(tasksLbl)
 
-            for i = 1, maxVisible do
-                local itemIdx = scrollOffset + i
-                local opt = currentList[itemIdx]
-                if opt then
-                    local y = startY + (i - 1)
-                    term.setCursorPos(2, y)
-                    if itemIdx == selected then
-                        term.setTextColor(theme.highlightText)
-                        term.setBackgroundColor(theme.highlightBg)
-                        local itemWidth = math.min(w - 3, 24)
-                        local displayLabel = opt.label
-                        if #displayLabel < itemWidth then
-                            displayLabel = displayLabel .. string.rep(" ", itemWidth - #displayLabel)
-                        end
-                        term.write(" " .. displayLabel .. " ")
-                        term.setBackgroundColor(theme.bg)
-                        
-                        -- Show Pin Hint
-                        if opt.isApp and viewingFolder == "All Apps" and h >= 16 then
-                            term.setCursorPos(2, h - 1)
-                            term.setTextColor(theme.mutedText or colors.gray)
-                            term.write("[F] Pin/Unpin Shortcut")
-                        end
-                    else
-                        term.setTextColor(theme.text)
-                        term.write(" " .. opt.label .. " ")
-                    end
-                end
-            end
+        term.setCursorPos(pinX, h)
+        if pinMode then
+            term.setBackgroundColor(theme.accent or colors.yellow)
+            term.setTextColor(colors.black)
+        else
+            term.setBackgroundColor(theme.statusBarBg or theme.titleBg or colors.gray)
+            term.setTextColor(theme.statusBarText or colors.white)
+        end
+        term.write(pinLbl)
 
-            -- Scroll indicator at bottom
-            if scrollOffset + maxVisible < #currentList then
-                term.setCursorPos(w - 2, startY + maxVisible)
-                term.setTextColor(colors.yellow)
-                term.write("v")
-            end
-            
-            local event, p1, p2, p3 = os.pullEvent()
-            if event == "key" then
-                local key = p1
-                if key == keys.up then
-                    selected = (selected == 1) and #currentList or selected - 1
-                elseif key == keys.down then
-                    selected = (selected == #currentList) and 1 or selected + 1
-                elseif key == keys.enter then
-                    local choice = currentList[selected]
-                    if not executeChoice(choice) then break end
-                elseif key == keys.f and inFolder == "All Apps" then
-                    local choice = currentList[selected]
-                    if choice and choice.isApp then
-                        local favKey = choice.appName or choice.label
-                        toggleFavorite(favKey)
-                        context.showMessage("Favorites", "Toggled " .. (choice.appName or choice.label))
-                    end
-                end
-            elseif event == "mouse_click" then
-                local btn, clickX, clickY = p1, p2, p3
-                local relativeRow = clickY - startY + 1
-                if relativeRow >= 1 and relativeRow <= maxVisible then
-                    local clickedIdx = scrollOffset + relativeRow
-                    if clickedIdx >= 1 and clickedIdx <= #currentList then
-                        selected = clickedIdx
-                        local choice = currentList[selected]
-                        if not executeChoice(choice) then break end
-                    end
-                end
-            elseif event == "mouse_scroll" then
-                local dir = p1
-                if dir < 0 then
-                    selected = (selected == 1) and #currentList or selected - 1
+        term.setBackgroundColor(theme.statusBarBg or theme.titleBg or colors.gray)
+        term.setCursorPos(pwrX, h)
+        term.setTextColor(theme.accent or colors.yellow)
+        term.write(pwrLbl)
+        term.setBackgroundColor(theme.bg or colors.black)
+
+        local event, p1, p2, p3 = os.pullEvent()
+        if event == "key" then
+            local key = p1
+            if key == keys.tab then
+                activeTab = (activeTab % #TABS) + 1
+                page = 1; selected = 1
+            elseif key == keys.one then activeTab = 1; page = 1; selected = 1
+            elseif key == keys.two then activeTab = 2; page = 1; selected = 1
+            elseif key == keys.three then activeTab = 3; page = 1; selected = 1
+            elseif key == keys.four then activeTab = 4; page = 1; selected = 1
+            elseif key == keys.left then
+                if pageCount > 0 and selected > 1 then
+                    selected = selected - 1
+                elseif page > 1 then
+                    page = page - 1; selected = perPage
                 else
-                    selected = (selected == #currentList) and 1 or selected + 1
+                    activeTab = (activeTab == 1) and #TABS or activeTab - 1
+                    page = 1; selected = 1
+                end
+            elseif key == keys.right then
+                if pageCount > 0 and selected < pageCount then
+                    selected = selected + 1
+                elseif page < totalPages then
+                    page = page + 1; selected = 1
+                else
+                    activeTab = (activeTab % #TABS) + 1
+                    page = 1; selected = 1
+                end
+            elseif key == keys.up then
+                if pageCount > 0 then
+                    selected = (selected - cols >= 1) and (selected - cols) or selected
+                end
+            elseif key == keys.down then
+                if pageCount > 0 then
+                    selected = (selected + cols <= pageCount) and (selected + cols) or selected
+                end
+            elseif key == keys.enter and pageCount > 0 then
+                local chosen = tabApps[startIdx + selected - 1]
+                if pinMode then
+                    toggleFavorite(chosen.appName)
+                else
+                    launchApp(chosen)
+                end
+            elseif key == keys.f and pageCount > 0 then
+                local chosen = tabApps[startIdx + selected - 1]
+                toggleFavorite(chosen.appName)
+            elseif key == keys.p then
+                pinMode = not pinMode
+            elseif key == keys.q then
+                local act = showPowerModal()
+                if act == "reboot" then os.reboot()
+                elseif act == "shutdown" then os.shutdown()
+                elseif act == "logout" then
+                    if fs.exists(SESSION_FILE) then fs.delete(SESSION_FILE) end
+                    state.username = nil
+                    state.nickname = nil
+                    state.session_token = nil
+                    state.isAdmin = false
+                    state.loggedOut = true
+                    local tList = taskManager.getTasks()
+                    for i = #tList, 1, -1 do
+                        if not tList[i].isSystem then taskManager.closeTask(i) end
+                    end
+                    return
+                end
+            end
+        elseif event == "mouse_scroll" then
+            if totalPages > 1 then
+                if p1 < 0 then
+                    page = (page == 1) and totalPages or page - 1
+                else
+                    page = (page == totalPages) and 1 or page + 1
+                end
+                selected = 1
+            end
+        elseif event == "mouse_click" then
+            local _, cx, cy = p1, p2, p3
+            if cy == 2 then
+                for i, hit in ipairs(tabHits) do
+                    if cx >= hit.x1 and cx <= hit.x2 then
+                        activeTab = i; page = 1; selected = 1
+                        break
+                    end
+                end
+            elseif cy == 3 and totalPages > 1 then
+                if prevHit and cx >= prevHit.x1 and cx <= prevHit.x2 then
+                    page = (page == 1) and totalPages or page - 1; selected = 1
+                elseif nextHit and cx >= nextHit.x1 and cx <= nextHit.x2 then
+                    page = (page == totalPages) and 1 or page + 1; selected = 1
+                end
+            elseif cy == h then
+                if cx >= tasksX and cx < tasksX + #tasksLbl then
+                    if taskManager.openSwitcher then taskManager.openSwitcher() end
+                elseif cx >= pinX and cx < pinX + #pinLbl then
+                    pinMode = not pinMode
+                elseif cx >= pwrX then
+                    local act = showPowerModal()
+                    if act == "reboot" then os.reboot()
+                    elseif act == "shutdown" then os.shutdown()
+                    elseif act == "logout" then
+                        if fs.exists(SESSION_FILE) then fs.delete(SESSION_FILE) end
+                        state.username = nil
+                        state.nickname = nil
+                        state.session_token = nil
+                        state.isAdmin = false
+                        state.loggedOut = true
+                        local tList = taskManager.getTasks()
+                        for i = #tList, 1, -1 do
+                            if not tList[i].isSystem then taskManager.closeTask(i) end
+                        end
+                        return
+                    end
+                end
+            else
+                for slot, hit in ipairs(cardHits) do
+                    if cx >= hit.x1 and cx <= hit.x2 and cy >= hit.y1 and cy <= hit.y2 then
+                        selected = slot
+                        if pinMode then
+                            toggleFavorite(hit.app.appName)
+                        else
+                            launchApp(hit.app)
+                        end
+                        break
+                    end
                 end
             end
         end
@@ -884,7 +1135,9 @@ local function main()
             parallel.waitForAny(taskSupervisor, gpsHeartbeat, backgroundListener)
             
             peripheral.find("modem", rednet.close)
-            if not state.username then
+            if state.loggedOut then
+                state.loggedOut = false
+            elseif not state.username then
                 clear(); print("Goodbye!"); break
             end
         end -- else

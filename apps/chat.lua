@@ -1,10 +1,10 @@
 --[[
-    Drunken OS - Chat Applet
+    Drunken OS - Chat Applet (v1.2)
     Modularized from drunken_os_apps.lua
 ]]
 
 local chat = {}
-local appVersion = 1.1
+local appVersion = 1.2
 
 local function getParent(context)
     return (context and context.parent) or context or {}
@@ -34,45 +34,76 @@ function chat.run(context)
     end
     local input = ""
     local lastMessage = ""
+    local scrollOffset = 0
+
+    local function drawInputAndActions()
+        local w, h = context.getSafeSize()
+        local inputWidth = w - 4
+        term.setBackgroundColor(context.theme.windowBg or colors.gray)
+        term.setCursorPos(1, h - 2)
+        term.write(string.rep(" ", w))
+        term.setCursorPos(2, h - 2)
+        term.setTextColor(context.theme.prompt or colors.cyan)
+        term.write("> ")
+        term.setTextColor(context.theme.text or colors.white)
+        local textToDraw = #input > inputWidth and "..." .. string.sub(input, -(inputWidth - 3)) or input
+        term.write(textToDraw)
+
+        term.setBackgroundColor(context.theme.bg or colors.black)
+        term.setCursorPos(1, h - 1)
+        term.clearLine()
+        term.setCursorPos(2, h - 1)
+        term.setTextColor(context.theme.successText or colors.lime)
+        term.write("[Send]")
+        local backLbl = "[Back]"
+        term.setCursorPos(w - #backLbl, h - 1)
+        term.setTextColor(context.theme.mutedText or colors.lightGray)
+        term.write(backLbl)
+        term.setTextColor(context.theme.text or colors.white)
+    end
 
     local function redrawAll()
         context.drawWindow("General Chat")
         local w, h = context.getSafeSize()
-        local line_y = h - 3
-        for i = #history, 1, -1 do
-            local wrapped = context.wordWrap(history[i], w - 2)
-            for j = #wrapped, 1, -1 do
-                if line_y < 2 then break end
-                term.setCursorPos(2, line_y)
-                term.write(wrapped[j])
-                line_y = line_y - 1
+        local allLines = {}
+        for _, msg in ipairs(history) do
+            local wrapped = context.wordWrap(msg, w - 2)
+            for _, wl in ipairs(wrapped) do
+                table.insert(allLines, wl)
             end
-            if line_y < 2 then break end
         end
-        local inputWidth = w - 4
-        term.setBackgroundColor(context.theme.windowBg)
-        term.setCursorPos(1, h - 2)
-        term.write(string.rep(" ", w))
-        term.setCursorPos(2, h - 2)
-        term.setTextColor(context.theme.prompt)
-        term.write("> ")
-        term.setTextColor(context.theme.text)
-        local textToDraw = #input > inputWidth and "..."..string.sub(input, -(inputWidth-3)) or input
-        term.write(textToDraw)
+
+        local viewH = math.max(1, h - 4)
+        local maxScroll = math.max(0, #allLines - viewH)
+        if scrollOffset > maxScroll then scrollOffset = maxScroll end
+        if scrollOffset < 0 then scrollOffset = 0 end
+
+        local endIdx = #allLines - scrollOffset
+        local line_y = h - 3
+        for idx = endIdx, 1, -1 do
+            if line_y < 2 then break end
+            term.setCursorPos(2, line_y)
+            term.setBackgroundColor(context.theme.bg or colors.black)
+            term.setTextColor(context.theme.text or colors.white)
+            term.write(allLines[idx])
+            line_y = line_y - 1
+        end
+        drawInputAndActions()
     end
 
-    local function redrawInputLineOnly()
-        local w, h = context.getSafeSize()
-        local inputWidth = w - 4
-        term.setBackgroundColor(context.theme.windowBg)
-        term.setCursorPos(1, h - 2)
-        term.write(string.rep(" ", w))
-        term.setCursorPos(2, h - 2)
-        term.setTextColor(context.theme.prompt)
-        term.write("> ")
-        term.setTextColor(context.theme.text)
-        local textToDraw = #input > inputWidth and "..."..string.sub(input, -(inputWidth-3)) or input
-        term.write(textToDraw)
+    local function sendMessage()
+        if input == "" then return end
+        local messageToSend = { from = getParent(context).username, text = input }
+        rednet.send(getParent(context).chatServerId, messageToSend, "SimpleChat")
+        local senderName = getParent(context).nickname or getParent(context).username or "Me"
+        lastMessage = string.format("[%s]: %s", senderName, messageToSend.text)
+        table.insert(history, lastMessage)
+        if #history > 100 then
+            table.remove(history, 1)
+        end
+        input = ""
+        scrollOffset = 0
+        redrawAll()
     end
 
     local function networkListener()
@@ -93,32 +124,46 @@ function chat.run(context)
 
     local function keyboardListener()
         while true do
-            local event, p1 = os.pullEvent()
+            local event, p1, p2, p3 = os.pullEvent()
+            local w, h = context.getSafeSize()
             if event == "key" then
                 if p1 == keys.tab then
                     break
+                elseif p1 == keys.up then
+                    scrollOffset = scrollOffset + 1
+                    redrawAll()
+                elseif p1 == keys.down then
+                    scrollOffset = math.max(0, scrollOffset - 1)
+                    redrawAll()
                 elseif p1 == keys.backspace then
                     if #input > 0 then
                         input = string.sub(input, 1, -2)
-                        redrawInputLineOnly()
+                        drawInputAndActions()
                     end
                 elseif p1 == keys.enter then
-                    if input ~= "" then
-                        local messageToSend = { from = getParent(context).username, text = input }
-                        rednet.send(getParent(context).chatServerId, messageToSend, "SimpleChat")
-                        local senderName = getParent(context).nickname or getParent(context).username or "Me"
-                        lastMessage = string.format("[%s]: %s", senderName, messageToSend.text)
-                        table.insert(history, lastMessage)
-                        if #history > 100 then
-                            table.remove(history, 1)
-                        end
-                        input = ""
-                        redrawAll()
-                    end
+                    sendMessage()
                 end
             elseif event == "char" then
                 input = input .. p1
-                redrawInputLineOnly()
+                drawInputAndActions()
+            elseif event == "mouse_scroll" then
+                if p1 < 0 then
+                    scrollOffset = scrollOffset + 1
+                else
+                    scrollOffset = math.max(0, scrollOffset - 1)
+                end
+                redrawAll()
+            elseif event == "mouse_click" then
+                local _, cx, cy = p1, p2, p3
+                if cy == 1 and cx >= w - 3 then
+                    break
+                elseif cy == h - 1 then
+                    if cx <= 8 then
+                        sendMessage()
+                    elseif cx >= w - 7 then
+                        break
+                    end
+                end
             elseif event == "terminate" then
                 break
             end

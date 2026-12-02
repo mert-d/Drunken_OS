@@ -35,15 +35,39 @@ function mail.readMail(context)
     local w, h = context.getSafeSize()
     local bodyLines = context.wordWrap(mailData.body or "", w - 3)
     local scroll = 1
+
+    local function saveAttachment(y)
+        local saveName = mailData.attachment.name
+        if fs.exists(saveName) then
+            if context.readInput("Overwrite? (y/n): ", y):lower() ~= "y" then
+                context.showMessage("Cancelled", "Save operation cancelled.")
+                return
+            end
+        end
+        local file = fs.open(saveName, "w")
+        if file then
+            file.write(mailData.attachment.content)
+            file.close()
+            context.showMessage("Success", "Saved '" .. saveName .. "'")
+        else
+            context.showMessage("Error", "Could not save file.")
+        end
+    end
+
     while true do
         context.drawWindow("Read Mail")
         local y = 3
-        term.setCursorPos(2, y); term.write("From:    " .. (mailData.from_nickname or "Unknown"))
-        term.setCursorPos(2, y + 1); term.write("To:      " .. (mailData.to or "Unknown"))
-        term.setCursorPos(2, y + 2); term.write("Subject: " .. (mailData.subject or "(No Subject)"))
-        term.setCursorPos(2, y + 4); term.write(string.rep("-", w - 2)); y = y + 5
-        
-        local bodyDisplayHeight = h - y - (mailData.attachment and 6 or 2)
+        local fromStr = "From: " .. (mailData.from_nickname or "Unknown")
+        local toStr   = "To:   " .. (mailData.to or "Unknown")
+        local subjStr = "Subj: " .. (mailData.subject or "(No Subject)")
+        term.setCursorPos(2, y);     term.write(fromStr:sub(1, w - 2))
+        term.setCursorPos(2, y + 1); term.write(toStr:sub(1, w - 2))
+        term.setCursorPos(2, y + 2); term.write(subjStr:sub(1, w - 2))
+        term.setCursorPos(2, y + 3); term.write(string.rep("-", w - 2))
+        y = y + 4
+
+        local reserveBottom = mailData.attachment and 4 or 2
+        local bodyDisplayHeight = math.max(1, h - y - reserveBottom)
         for i = 1, bodyDisplayHeight do
             local lineIndex = scroll + i - 1
             if lineIndex <= #bodyLines then
@@ -51,15 +75,24 @@ function mail.readMail(context)
                 term.write(bodyLines[lineIndex])
             end
         end
-        y = y + bodyDisplayHeight + 1
 
         if mailData.attachment then
-            term.setCursorPos(2, y); term.write(string.rep("-", w - 2)); y = y + 1
-            term.setCursorPos(2, y); term.write("Attachment: " .. mailData.attachment.name); y = y + 2
-            term.setTextColor(context.theme.prompt); term.setCursorPos(2, y); term.write("Save this file? (Y/N)")
+            local attY = h - 3
+            term.setCursorPos(2, attY); term.write(string.rep("-", w - 2))
+            term.setCursorPos(2, attY + 1)
+            term.write(("File: " .. mailData.attachment.name):sub(1, w - 2))
+            term.setCursorPos(2, h - 1)
+            term.setTextColor(context.theme.successText or colors.lime)
+            term.write("[Save(Y)]")
+            term.setCursorPos(w - 7, h - 1)
+            term.setTextColor(context.theme.mutedText or colors.lightGray)
+            term.write("[Back]")
         else
-            term.setTextColor(context.theme.prompt); term.setCursorPos(2, h - 2); term.write("Press TAB to return...")
+            term.setTextColor(context.theme.mutedText or colors.lightGray)
+            term.setCursorPos(2, h - 1)
+            term.write("[Q/Tap] Back")
         end
+        term.setTextColor(context.theme.text or colors.white)
 
         local event, p1, p2, p3 = os.pullEvent()
         if event == "key" then
@@ -71,36 +104,28 @@ function mail.readMail(context)
             elseif key == keys.tab or key == keys.q then
                 break
             elseif mailData.attachment and key == keys.y then
-            local saveName = mailData.attachment.name
-            if fs.exists(saveName) then
-                if context.readInput("Overwrite '"..saveName.."'? (y/n): ", y + 1):lower() ~= "y" then
-                    context.showMessage("Cancelled", "Save operation cancelled.")
-                    break
-                end
+                saveAttachment(h - 1)
+                break
+            elseif mailData.attachment and key == keys.n then
+                context.showMessage("Cancelled", "Save operation cancelled.")
+                break
             end
-            local file = fs.open(saveName, "w")
-            if file then
-                file.write(mailData.attachment.content)
-                file.close()
-                context.showMessage("Success", "File saved as '"..saveName.."'")
-            else
-                context.showMessage("Error", "Could not open file for writing.")
-            end
-            break
-        elseif mailData.attachment and key == keys.n then
-            context.showMessage("Cancelled", "Save operation cancelled.")
-            break
-        end
         elseif event == "mouse_scroll" then
-            local dir = p1
-            if dir < 0 then
+            if p1 < 0 then
                 scroll = math.max(1, scroll - 1)
             else
                 scroll = math.min(math.max(1, #bodyLines - bodyDisplayHeight + 1), scroll + 1)
             end
         elseif event == "mouse_click" then
             local _, cx, cy = p1, p2, p3
-            if (cy == 1 and cx >= w - 3) or (not mailData.attachment and cy >= h - 2) then
+            if cy == 1 and cx >= w - 3 then
+                break
+            elseif mailData.attachment and cy == h - 1 then
+                if cx <= 10 then
+                    saveAttachment(h - 1)
+                end
+                break
+            elseif not mailData.attachment and cy >= h - 1 then
                 break
             end
         end
@@ -139,27 +164,50 @@ function mail.viewInbox(context)
     while true do
         context.drawWindow("Inbox")
         local w, h = context.getSafeSize()
-        local listHeight = h - 5
-        
+        local isPocket = (w <= 30)
+        local listStartY = 3
+        local listHeight = math.max(1, h - 5)
+
         for i = scroll, math.min(scroll + listHeight - 1, #inbox) do
             local m = inbox[i]
-            local line = string.format("From: %-15s Subject: %s", m.from_nickname, m.subject)
-            if m.attachment then line = line .. " [FILE]" end
-            term.setCursorPos(2, 2 + (i - scroll) + 1)
-            if i == selected then
-                term.setBackgroundColor(context.theme.highlightBg); term.setTextColor(context.theme.highlightText)
+            local line
+            if isPocket then
+                local tag = m.attachment and "*" or " "
+                local fromShort = (m.from_nickname or "?"):sub(1, 7)
+                line = string.format("%s%-7s %s", tag, fromShort, m.subject or "")
             else
-                term.setBackgroundColor(context.theme.windowBg); term.setTextColor(context.theme.text)
+                line = string.format("From: %-14s Subj: %s", (m.from_nickname or "?"):sub(1, 14), m.subject or "")
+                if m.attachment then line = line .. " [FILE]" end
             end
-            term.write(string.sub(line, 1, w - 2))
+            local rowY = listStartY + (i - scroll)
+            term.setCursorPos(2, rowY)
+            if i == selected then
+                term.setBackgroundColor(context.theme.highlightBg)
+                term.setTextColor(context.theme.highlightText)
+            else
+                term.setBackgroundColor(context.theme.bg or colors.black)
+                term.setTextColor(context.theme.text)
+            end
+            local trimmed = string.sub(line, 1, w - 2)
+            term.write(trimmed .. string.rep(" ", math.max(0, (w - 2) - #trimmed)))
         end
-        
-        term.setBackgroundColor(context.theme.windowBg)
-        term.setTextColor(context.theme.prompt)
-        local helpText = "ENTER: Read | D: Delete | TAB: Back"
-        term.setCursorPos(w - #helpText, h - 2)
-        term.write(helpText)
-        
+
+        term.setBackgroundColor(context.theme.bg or colors.black)
+        term.setCursorPos(2, h - 1)
+        if isPocket then
+            term.setTextColor(context.theme.prompt or colors.cyan)
+            term.write("[Read]")
+            term.setCursorPos(10, h - 1)
+            term.setTextColor(context.theme.errorText or colors.red)
+            term.write("[Del]")
+            term.setCursorPos(w - 6, h - 1)
+            term.setTextColor(context.theme.mutedText or colors.lightGray)
+            term.write("[Back]")
+        else
+            term.setTextColor(context.theme.prompt or colors.cyan)
+            term.write("[Enter] Read  [D] Delete  [Q] Back")
+        end
+
         local event, p1, p2, p3 = os.pullEvent()
         if event == "key" then
             local key = p1
@@ -177,6 +225,7 @@ function mail.viewInbox(context)
                 table.remove(inbox, selected)
                 if #inbox == 0 then break end
                 selected = math.max(1, math.min(selected, #inbox))
+                if scroll > math.max(1, #inbox - listHeight + 1) then scroll = math.max(1, #inbox - listHeight + 1) end
             elseif key == keys.tab or key == keys.q then
                 break
             end
@@ -191,8 +240,8 @@ function mail.viewInbox(context)
             end
         elseif event == "mouse_click" then
             local btn, cx, cy = p1, p2, p3
-            if cy >= 4 and cy < 4 + listHeight then
-                local clickedIdx = scroll + (cy - 4)
+            if cy >= listStartY and cy < listStartY + listHeight then
+                local clickedIdx = scroll + (cy - listStartY)
                 if clickedIdx >= 1 and clickedIdx <= #inbox then
                     if selected == clickedIdx then
                         context.mail_to_read = inbox[selected]
@@ -201,8 +250,22 @@ function mail.viewInbox(context)
                         selected = clickedIdx
                     end
                 end
-            elseif cy >= h - 2 and cx > math.floor(w * 0.6) then
-                break
+            elseif cy == h - 1 then
+                if isPocket then
+                    if cx <= 8 then
+                        context.mail_to_read = inbox[selected]
+                        mail.readMail(context)
+                    elseif cx >= 9 and cx <= 16 then
+                        rednet.send(getParent(context).mailServerId, {type = "delete", user = getParent(context).username, session_token = getParent(context).session_token, id = inbox[selected].id}, "SimpleMail")
+                        table.remove(inbox, selected)
+                        if #inbox == 0 then break end
+                        selected = math.max(1, math.min(selected, #inbox))
+                    elseif cx >= w - 7 then
+                        break
+                    end
+                elseif cx > math.floor(w * 0.6) then
+                    break
+                end
             elseif cy == 1 and cx >= w - 3 then
                 break
             end
@@ -217,12 +280,14 @@ end
 -- @param subject string: The mail theme.
 -- @param attachment table|nil: An optional file to embed within the mail.
 function mail.composeAndSend(context, to, subject, attachment)
-    context.drawWindow("Compose Mail Body")
+    context.drawWindow("Compose Mail")
     local w, h = context.getSafeSize()
-    term.setCursorPos(w - 26, h)
-    term.write("ENTER on empty line to send")
+    term.setCursorPos(2, h - 1)
+    term.setTextColor(context.theme.mutedText or colors.lightGray)
+    term.write(w <= 30 and "Empty line = Send" or "ENTER on empty line to send")
+    term.setTextColor(context.theme.text or colors.white)
     term.setCursorPos(2, 4)
-    term.write("Enter message body:")
+    term.write("Enter message:")
     
     local bodyLines = {}
     local y = 6

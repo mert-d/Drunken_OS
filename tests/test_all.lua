@@ -38,6 +38,7 @@ local tests = {
     { name = "Drunken Crafter v2 Sequenced",  file = "tests/test_drunken_sequenced.lua" },
     { name = "Drunken Crafter 3-Heat Basin",  file = "tests/test_drunken_basin.lua" },
     { name = "Drunken Bites v2 Auto Kitchen", file = "tests/test_drunken_bites.lua" },
+    { name = "Mobile UI Redesign & Manifest", file = "tests/test_mobile_ui.lua" },
 }
 
 print("========================================================")

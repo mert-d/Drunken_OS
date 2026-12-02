@@ -102,21 +102,13 @@ return {
                 "apps/arcade.lua",
                 "apps/bank.lua",
                 "apps/chat.lua",
-                "apps/doctor.lua",
                 "apps/drunken_bites.lua",
                 "apps/files.lua",
                 "apps/mail.lua",
-                "apps/merchant.lua",
-                "apps/settings.lua",
                 "apps/system.lua",
                 "apps/store.lua",
                 "apps/calc.lua",
                 "apps/notes.lua",
-                "apps/remote.lua",
-                "apps/radar.lua",
-                "apps/flight_control.lua",
-                "clients/remote_switch.lua",
-                "clients/ILS_Beacon_Tower.lua",
                 "games/Drunken_Doom.lua",
                 "games/Drunken_Duels.lua",
                 "games/Drunken_Dungeons.lua",
@@ -363,26 +355,20 @@ return {
         "apps/drunken_bites.lua",
         "apps/files.lua",
         "apps/mail.lua",
-        "apps/settings.lua",
         "apps/system.lua",
         "apps/store.lua",
         "apps/calc.lua",
         "apps/notes.lua",
         "apps/remote.lua",
         "apps/radar.lua",
-        "apps/flight_control.lua"
+        "apps/developer.lua"
     },
     
     store = {
-        ["Developer Portal"] = "apps/developer.lua",
         ["Drunken Remote"]   = "apps/remote.lua",
         ["NetRadar"]         = "apps/radar.lua",
-        ["Avionics FCS"]     = "apps/flight_control.lua",
         ["System Doctor"]    = "apps/doctor.lua",
-        ["Calculator"]       = "apps/calc.lua",
-        ["Notes Scratchpad"] = "apps/notes.lua",
-        ["Connect 4"]        = "games/Drunken_Connect4.lua",
-        ["Battleship"]       = "games/Drunken_Battleship.lua"
+        ["Developer Portal"] = "apps/developer.lua"
     },
 
     all_games = {

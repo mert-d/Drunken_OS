@@ -13,8 +13,8 @@ local developer = {}
 -- Main routing logic and UI drawing for the Developer Portal.
 -- @param context table: The OS context object containing program environment info.
 local function mainMenu(context)
-    -- Check Admin Status (Assume context has it or check sys)
-    local isAdmin = context.isAdmin or false
+    -- Check Admin Status
+    local isAdmin = (context and context.parent and context.parent.isAdmin) or (context and context.isAdmin) or false
 
     while true do
         SDK.UI.drawWindow("Developer Portal")

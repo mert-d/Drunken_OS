@@ -34,7 +34,8 @@ local function getBankSession(context)
 
     context.drawWindow("Bank Login")
     local w, h = context.getSafeSize()
-    term.setCursorPos(2, 4); term.write("Enter your 6-Digit Bank PIN")
+    term.setCursorPos(2, 4)
+    term.write(w <= 30 and "Enter 6-Digit PIN" or "Enter your 6-Digit Bank PIN")
     
     local pin_str = context.readInput("PIN: ", 6, true)
     if not pin_str or #pin_str ~= 6 or not tonumber(pin_str) then
@@ -82,8 +83,13 @@ function bank.run(context)
         local selected = 1
         
         while true do
-            context.drawWindow("Pocket Bank | $" .. balance)
+            local w, h = context.getSafeSize()
+            local winTitle = (w <= 30) and ("Bank $" .. balance) or ("Pocket Bank | $" .. balance)
+            context.drawWindow(winTitle)
             context.drawMenu(options, selected, 2, 4)
+            term.setCursorPos(2, h - 1)
+            term.setTextColor(context.theme.mutedText or colors.lightGray)
+            term.write("[Enter:Select] [Q:Back]")
             local event, p1, p2, p3 = os.pullEvent()
             if event == "key" then
                 local key = p1
@@ -97,6 +103,8 @@ function bank.run(context)
                 if clickedIdx >= 1 and clickedIdx <= #options then
                     selected = clickedIdx
                     break
+                elseif (clickY == h - 1 and clickX > math.floor(w / 2)) or (clickY == 1 and clickX >= w - 3) then
+                    return
                 end
             elseif event == "mouse_scroll" then
                 local dir = p1
@@ -110,25 +118,42 @@ function bank.run(context)
         if selected == 1 then
             context.showMessage("Balance", "Your current balance is: $" .. balance)
         elseif selected == 2 then
-            context.drawWindow("Exchange Rates")
             local w, h = context.getSafeSize()
-            local y = 4
             local sortedRates = {}
             for name, data in pairs(rates) do
                 table.insert(sortedRates, { name = name, data = data })
             end
             table.sort(sortedRates, function(a, b) return a.name < b.name end)
-            
-            for _, entry in ipairs(sortedRates) do
-                if y > h - 2 then break end
-                term.setCursorPos(2, y)
-                local clean = entry.name:gsub("minecraft:", ""):gsub("_", " ")
-                local val = (type(entry.data) == "table" and (entry.data.current or entry.data.price)) or tonumber(entry.data) or 0
-                term.write(string.format("%s: $%d", clean:sub(1,15), val))
-                y = y + 1
+            local rScroll = 1
+            local listH = math.max(1, h - 5)
+            while true do
+                context.drawWindow("Exchange Rates")
+                local y = 3
+                for idx = rScroll, math.min(#sortedRates, rScroll + listH - 1) do
+                    local entry = sortedRates[idx]
+                    term.setCursorPos(2, y)
+                    local clean = entry.name:gsub("minecraft:", ""):gsub("_", " ")
+                    local val = (type(entry.data) == "table" and (entry.data.current or entry.data.price)) or tonumber(entry.data) or 0
+                    term.write(string.format("%s: $%d", clean:sub(1, w - 10), val))
+                    y = y + 1
+                end
+                term.setCursorPos(2, h - 1)
+                term.setTextColor(context.theme.mutedText or colors.lightGray)
+                term.write("Tap or [Q] Back")
+                local ev, p1 = os.pullEvent()
+                if ev == "key" and (p1 == keys.q or p1 == keys.tab or p1 == keys.enter) then
+                    break
+                elseif ev == "key" and p1 == keys.up then
+                    rScroll = math.max(1, rScroll - 1)
+                elseif ev == "key" and p1 == keys.down then
+                    rScroll = math.min(math.max(1, #sortedRates - listH + 1), rScroll + 1)
+                elseif ev == "mouse_scroll" then
+                    if p1 < 0 then rScroll = math.max(1, rScroll - 1)
+                    else rScroll = math.min(math.max(1, #sortedRates - listH + 1), rScroll + 1) end
+                elseif ev == "mouse_click" then
+                    break
+                end
             end
-            term.setCursorPos(2, h-1); term.setTextColor(context.theme.prompt); term.write("Press any key...")
-            os.pullEvent()
         elseif selected == 3 then
             context.drawWindow("Transfer Funds")
             local recipient = context.readInput("Recipient: ", 4)
@@ -190,14 +215,18 @@ function bank.pay(context)
 
         local selected = 1
         while true do
+            local w, h = context.getSafeSize()
             context.drawWindow("Pay Merchant")
             term.setCursorPos(2, 4); term.write("Balance: $" .. balance)
             if shop then
                 term.setCursorPos(2, 6); term.setTextColor(context.theme.successText or colors.green)
-                term.write("Nearby: " .. shop.name)
+                term.write(("Nearby: " .. shop.name):sub(1, w - 2))
                 term.setTextColor(context.theme.text)
             end
             context.drawMenu(options, selected, 2, 8)
+            term.setCursorPos(2, h - 1)
+            term.setTextColor(context.theme.mutedText or colors.lightGray)
+            term.write("[Enter:Select] [Q:Back]")
             local event, p1, p2, p3 = os.pullEvent()
             if event == "key" then
                 local key = p1
@@ -211,6 +240,8 @@ function bank.pay(context)
                 if clickedIdx >= 1 and clickedIdx <= #options then
                     selected = clickedIdx
                     break
+                elseif (clickY == h - 1 and clickX > math.floor(w / 2)) or (clickY == 1 and clickX >= w - 3) then
+                    return
                 end
             elseif event == "mouse_scroll" then
                 local dir = p1
