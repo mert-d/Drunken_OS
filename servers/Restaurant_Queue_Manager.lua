@@ -1839,7 +1839,6 @@ local function main()
     local lastLoggedKitchenErr = nil
 
     local function runKitchenStep()
-        if viewMode == "SETTINGS" then return end
         local okStep, stepRes = pcall(kitchen.step, kitchen)
         if not okStep then
             kitchen.lastError = tostring(stepRes)
@@ -1976,7 +1975,7 @@ local function main()
         if drainInbox() == "QUIT" then return "QUIT" end
 
         tickCounter = tickCounter + 1
-        if viewMode ~= "SETTINGS" and (tickCounter % 40 == 1) then
+        if (tickCounter % 40 == 1) then
             local okA, r, m = pcall(kitchen.refreshAvailability, kitchen, false)
             if drainInbox() == "QUIT" then return "QUIT" end
             if okA and kitchen.availabilityKnown and (r ~= lastReadyCnt or m ~= lastMissingCnt) then

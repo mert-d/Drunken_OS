@@ -1485,8 +1485,8 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
                 pushStackFlexible(st.potSide, inputName, 8, sideSlots[8].count)
             end
         end
-        -- Sweep any stray leftover items in potTop slots 1..6 when potTop is a cooking_pot
-        local maxPotSlot = nameOrTypeContains(st.potTop, "cooking_pot") and 6 or nil
+        -- Sweep any stray leftover items in potTop slots 1..6 when potTop is a cooking_pot or buffer inventory (non-hopper)
+        local maxPotSlot = (not nameOrTypeContains(st.potTop, "hopper")) and 6 or nil
         if maxPotSlot then
             local _, topSlots = self:getInventoryCounts(st.potTop)
             for sNum, remInfo in pairs(topSlots) do
