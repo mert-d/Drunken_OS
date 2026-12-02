@@ -63,6 +63,7 @@ local DEFAULT_CFG = {
 
 local cfg = {}
 local rednetOpen = false
+local hostingRestaurant = false
 local bankServerId = nil
 local kitchenId = nil
 local kitchenLastSeen = 0
@@ -174,6 +175,19 @@ local function discoverMonitors()
     return mons
 end
 
+local function ensureRestaurantHost()
+    if not (rednetOpen and rednet) then return false end
+    if hostingRestaurant then return true end
+    local okHost = pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
+    if okHost then
+        hostingRestaurant = true
+        logActivity("Host aktif: " .. RESTAURANT_PROTOCOL .. " (restaurant.server)")
+        flushLogs()
+        return true
+    end
+    return false
+end
+
 local function openAllModems()
     if not (peripheral and rednet) then return false, nil end
     local opened = {}
@@ -189,9 +203,9 @@ local function openAllModems()
         end
     end
     if #opened > 0 then
-        pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
-        pcall(rednet.host, KitchenIPC.PROTOCOL, KitchenIPC.HOST_MANAGER)
         rednetOpen = true
+        pcall(rednet.host, KitchenIPC.PROTOCOL, KitchenIPC.HOST_MANAGER)
+        ensureRestaurantHost()
         return true, primary or table.concat(opened, ",")
     end
     return false, nil
@@ -449,7 +463,12 @@ function ipcHandlers.kitchen_hello(senderId)
     if prev ~= senderId then
         logActivity("Mutfak bilgisayari baglandi (#" .. tostring(senderId) .. ")")
     end
+    if not hostingRestaurant then ensureRestaurantHost() end
     sendHelloToKitchen(senderId)
+end
+
+function ipcHandlers.kitchen_unhosted()
+    ensureRestaurantHost()
 end
 
 function ipcHandlers.kitchen_pong(senderId)
@@ -463,6 +482,7 @@ function ipcHandlers.menu_snapshot(senderId, message)
     kitchenLastSeen = os.clock and os.clock() or 0
     snapshot = message.snapshot
     itemIndex = KitchenIPC.indexSnapshot(snapshot)
+    if not hostingRestaurant then ensureRestaurantHost() end
 
     if not cfg._defaultsInherited and type(snapshot.defaults) == "table" then
         local d = snapshot.defaults
@@ -1253,6 +1273,7 @@ local function main()
                     pcall(rednet.unhost, RESTAURANT_PROTOCOL)
                     pcall(rednet.unhost, KitchenIPC.PROTOCOL)
                 end
+                hostingRestaurant = false
                 term.setBackgroundColor(colors.black)
                 term.setTextColor(colors.white)
                 term.clear()
@@ -1304,6 +1325,9 @@ local function main()
     local function onPollTick()
         checkDispatchTimeouts()
         tickCounter = tickCounter + 1
+        if rednetOpen and not hostingRestaurant and (tickCounter % 8 == 0) then
+            ensureRestaurantHost()
+        end
         if tickCounter % 20 == 0 then
             flushLogs()
             local now = os.epoch and os.epoch("utc") or 0

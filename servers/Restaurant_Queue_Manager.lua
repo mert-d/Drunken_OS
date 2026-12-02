@@ -141,9 +141,12 @@ local function syncRestaurantHosting()
         pcall(rednet.unhost, RESTAURANT_PROTOCOL)
         hostingRestaurant = false
         lastKioskSig = nil
+        if type(remoteManagerId) == "number" then
+            pcall(rednet.send, remoteManagerId, { type = "kitchen_unhosted" }, KitchenIPC.PROTOCOL)
+        end
     elseif (not delegated) and (not hostingRestaurant) then
-        pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
-        hostingRestaurant = true
+        local okHost = pcall(rednet.host, RESTAURANT_PROTOCOL, "restaurant.server")
+        hostingRestaurant = (okHost == true)
         lastKioskSig = nil
     end
 end
@@ -182,6 +185,13 @@ local function openBestModem()
     end
     if #opened > 0 then
         rednetOpen = true
+        pcall(rednet.host, KitchenIPC.PROTOCOL, KitchenIPC.HOST_KITCHEN)
+        if not remoteManagerId and (kitchen and kitchen.cfg and kitchen.cfg.operationMode) ~= "standalone" then
+            local foundMgr = rednet.lookup(KitchenIPC.PROTOCOL, KitchenIPC.HOST_MANAGER)
+            if type(foundMgr) == "number" then
+                remoteManagerId = foundMgr
+            end
+        end
         syncRestaurantHosting()
         return true, primary or table.concat(opened, ",")
     end
