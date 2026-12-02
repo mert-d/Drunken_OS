@@ -1826,6 +1826,8 @@ local function main()
         pollTimer = os.startTimer(delay or pollInterval)
     end
 
+    local lastLoggedKitchenErr = nil
+
     local function runKitchenStep()
         if viewMode == "SETTINGS" then return end
         local okStep, stepRes = pcall(kitchen.step, kitchen)
@@ -1836,6 +1838,12 @@ local function main()
             for _, fin in ipairs(stepRes.finished) do
                 logActivity(string.format("[%s] %s -> %s", fin.dest, fin.recipe, fin.station))
             end
+        end
+        if kitchen.lastError and kitchen.lastError ~= lastLoggedKitchenErr then
+            lastLoggedKitchenErr = kitchen.lastError
+            logActivity(kitchen.lastError, true)
+        elseif not kitchen.lastError then
+            lastLoggedKitchenErr = nil
         end
     end
 

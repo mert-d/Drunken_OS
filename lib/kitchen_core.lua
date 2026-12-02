@@ -1431,18 +1431,35 @@ function KitchenCore:startStationJob(rec, dest, orderId, invSlots)
         if sideSlots[9] and sideSlots[9].count > 0 then
             return false, "Cooking Pot cikisi dolu"
         end
+        -- Sweep any mismatched container in potSide slot 8 back to inputName
+        if sideSlots[8] and sideSlots[8].count > 0 then
+            local matchesReq = rec.container and rec.container ~= "" and self:itemMatchesMatcher(sideSlots[8].name, rec.container)
+            if not matchesReq then
+                pushStackFlexible(st.potSide, inputName, 8, sideSlots[8].count)
+            end
+        end
+        -- Sweep any stray leftover items in potTop slots 1..6 when potTop is a cooking_pot
+        local maxPotSlot = nameOrTypeContains(st.potTop, "cooking_pot") and 6 or nil
+        if maxPotSlot then
+            local _, topSlots = self:getInventoryCounts(st.potTop)
+            for sNum, remInfo in pairs(topSlots) do
+                if sNum <= 6 and remInfo and remInfo.count > 0 then
+                    pushStackFlexible(st.potTop, inputName, sNum, remInfo.count)
+                end
+            end
+        end
         -- Push container (bowl/bottle) to potSide slot 8 first if required
         if rec.container and rec.container ~= "" then
-            local hasContInPot = (sideSlots[8] and sideSlots[8].count > 0 and self:itemMatchesMatcher(sideSlots[8].name, rec.container))
+            local _, sideAfter = self:getInventoryCounts(st.potSide)
+            local hasContInPot = (sideAfter[8] and sideAfter[8].count > 0 and self:itemMatchesMatcher(sideAfter[8].name, rec.container))
             if not hasContInPot then
                 local okC, errC = consumeIngredientsToTarget(self, invSlots, { [rec.container] = 1 }, st.potSide, nil, isCust)
                 if not okC then return false, "Kap itilemedi: " .. tostring(errC) end
-            elseif isCust and self.customerReserved[sideSlots[8].name] then
-                self.customerReserved[sideSlots[8].name] = math.max(0, self.customerReserved[sideSlots[8].name] - 1)
+            elseif isCust and self.customerReserved[sideAfter[8].name] then
+                self.customerReserved[sideAfter[8].name] = math.max(0, self.customerReserved[sideAfter[8].name] - 1)
             end
         end
         -- Push up to 6 ingredients into potTop (if potTop is a Hopper/inventory, push without fixed 6-slot indexing)
-        local maxPotSlot = nameOrTypeContains(st.potTop, "cooking_pot") and 6 or nil
         local okIng, errIng = consumeIngredientsToTarget(self, invSlots, rec.ingredients, st.potTop, maxPotSlot, isCust)
         if not okIng then return false, "Pot malzemesi itilemedi: " .. tostring(errIng) end
 
@@ -1705,7 +1722,20 @@ function KitchenCore:pollActiveStations()
                 table.insert(events, { station = "cooking_pot", action = "FINISHED", recipe = potJob.recipe.name, dest = potJob.dest })
             end
         elseif (now - potJob.startedAt) > timeout then
-            self.lastError = "Cooking Pot zaman asimi (Alti isitiliyor mu? / Kase var mi?)"
+            local hopperMulti = false
+            if nameOrTypeContains(st.potTop, "hopper") and potJob.recipe and potJob.recipe.ingredients then
+                for _, reqQty in pairs(potJob.recipe.ingredients) do
+                    if (tonumber(reqQty) or 0) > 1 then
+                        hopperMulti = true
+                        break
+                    end
+                end
+            end
+            if hopperMulti then
+                self.lastError = "Pot zaman asimi: Hopper ayni malzemeyi ust uste koyar! Pot UST'e Wired Modem takin."
+            else
+                self.lastError = "Cooking Pot zaman asimi (Alti isitiliyor mu? / Kase var mi?)"
+            end
         end
     end
 
